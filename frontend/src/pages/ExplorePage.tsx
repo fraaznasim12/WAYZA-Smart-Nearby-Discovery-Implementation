@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { useSearchParams, Link } from 'react-router-dom';
+import { useSearchParams, Link, useLocation } from 'react-router-dom';
 import { IndianLocationSelector } from '../components/common/IndianLocationSelector';
 import {
   Search,
@@ -29,24 +29,82 @@ import {
   Sparkles,
   ArrowRight,
   CheckCircle2,
+  Pill,
+  Car,
+  CreditCard,
+  Bath,
+  Building,
+  Hotel as HotelIcon,
+  Bus,
+  Plane,
 } from 'lucide-react';
 import { PageLayout } from '../components/layout/PageLayout';
 import { StatusBadge } from '../components/common/StatusBadge';
-import { PlaceMap } from '../components/map/PlaceMap';
+import { PlaceMap, SelectedLocationInfo, AiMapRecommendationItem } from '../components/map/PlaceMap';
 import { placeService } from '../services/placeService';
-import { Place, PageMetadata } from '../types/place';
+import { Place, PageMetadata, NormalizedPlacesResult, CategoryMeta } from '../types/place';
+import {
+  normalizeAnyPlacesResponse,
+  getCategoryLabel,
+  isDeprecatedCategory,
+  mergeAndDeduplicatePlaces,
+  computeBoundingBoxCenterAndRadius,
+  clampRadius,
+  syncCategories,
+  fetchCategoriesWithRetry,
+  CategoryOption,
+  isValidCoordinate,
+  formatCoordinates,
+  isSearchThrottled,
+} from '../services/placesNormalization';
 import { AccessibilityProfileSection } from '../components/accessibility/AccessibilityProfileSection';
 import { CommunityReviewsSection } from '../components/community/CommunityReviewsSection';
 import { useAuth } from '../context/AuthContext';
+import { LocationSuggestion } from '../services/locationService';
+
+export interface RecommendationNavItem {
+  placeId: string;
+  placeName?: string;
+  matchReason?: string;
+  evidenceLevel?: string;
+  place?: Place;
+}
+
+interface LocationNavState {
+  aiRecommendation?: RecommendationNavItem;
+  aiRecommendations?: RecommendationNavItem[];
+  allRecommendations?: RecommendationNavItem[];
+}
 
 export const ExplorePage: React.FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
+  const location = useLocation();
   const { isAuthenticated } = useAuth();
 
   // Search Input State (controlled inputs)
   const [searchInput, setSearchInput] = useState<string>(searchParams.get('q') || '');
   const [cityInput, setCityInput] = useState<string>(searchParams.get('city') || '');
   const [stateInput, setStateInput] = useState<string>(searchParams.get('state') || '');
+
+  // Selected Administrative Location (City/District/State) for Smart Map
+  const [selectedLocation, setSelectedLocation] = useState<SelectedLocationInfo | null>(() => {
+    const city = searchParams.get('city');
+    const state = searchParams.get('state');
+    if (city || state) {
+      return { city: city || null, state: state || null, lat: null, lng: null };
+    }
+    return null;
+  });
+
+  // AI Recommendation State for Smart Map
+  const [aiRecommendations, setAiRecommendations] = useState<AiMapRecommendationItem[]>([]);
+  const aiResolvedPlacesRef = useRef<Place[]>([]);
+
+  // Fast lookup for AI recommended place items
+  const aiRecMap = useMemo(
+    () => new Map(aiRecommendations.map((r) => [r.placeId, r])),
+    [aiRecommendations]
+  );
 
   // Applied Filter State (triggers API query)
   const [searchQuery, setSearchQuery] = useState<string>(searchParams.get('q') || '');
@@ -61,12 +119,20 @@ export const ExplorePage: React.FC = () => {
   const [isNearbyActive, setIsNearbyActive] = useState<boolean>(false);
   const [userLocation, setUserLocation] = useState<{ lat: number; lng: number; accuracy?: number } | null>(null);
   const [radiusMeters, setRadiusMeters] = useState<number>(5000);
+  const [isLiveDiscoveryMode, setIsLiveDiscoveryMode] = useState<boolean>(true);
+  const [isForceLive, setIsForceLive] = useState<boolean>(false);
   const [geoError, setGeoError] = useState<string | null>(null);
   const [geoSuccessMessage, setGeoSuccessMessage] = useState<string | null>(null);
   const [isLocating, setIsLocating] = useState<boolean>(false);
 
+  // Map-Click Discovery State
+  const [clickedLocation, setClickedLocation] = useState<{ lat: number; lng: number } | null>(null);
+  const [isMapClickSearching, setIsMapClickSearching] = useState<boolean>(false);
+  const lastClickSearchTimestampRef = useRef<number>(0);
+
   // Data & Selection State
   const [places, setPlaces] = useState<Place[]>([]);
+  const [normalizedResult, setNormalizedResult] = useState<NormalizedPlacesResult | null>(null);
   const [pageMetadata, setPageMetadata] = useState<PageMetadata>({
     size: 10,
     number: 0,
@@ -77,6 +143,31 @@ export const ExplorePage: React.FC = () => {
   const [showMapView, setShowMapView] = useState<boolean>(true);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [apiError, setApiError] = useState<string | null>(null);
+
+  // Dynamic Category Registry State
+  const [backendCategories, setBackendCategories] = useState<CategoryMeta[]>([]);
+  const [isCategoriesLoading, setIsCategoriesLoading] = useState<boolean>(true);
+  const [categoriesError, setCategoriesError] = useState<string | null>(null);
+
+  // Dynamic Category Synchronization
+  const loadCategories = useCallback(async () => {
+    setIsCategoriesLoading(true);
+    setCategoriesError(null);
+    try {
+      const data = await fetchCategoriesWithRetry(() => placeService.getCategories(), 2, 500);
+      setBackendCategories(data);
+    } catch (err: unknown) {
+      console.warn('Failed to retrieve categories from backend registry:', err);
+      const msg = err instanceof Error ? err.message : 'Unable to load categories';
+      setCategoriesError(msg);
+    } finally {
+      setIsCategoriesLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadCategories();
+  }, [loadCategories]);
 
   const detailsRef = useRef<HTMLDivElement | null>(null);
 
@@ -97,6 +188,16 @@ export const ExplorePage: React.FC = () => {
     if (feat) {
       setSelectedFeatures([feat]);
     }
+    if (city || stateVal) {
+      setSelectedLocation((prev) => {
+        if (prev && (prev.city === city || (!city && prev.state === stateVal)) && prev.lat && prev.lng) {
+          return prev;
+        }
+        return { city: city || null, state: stateVal || null, lat: null, lng: null };
+      });
+    } else {
+      setSelectedLocation(null);
+    }
   }, [searchParams]);
 
   // Smooth scroll to selected place details on mobile / viewport focus
@@ -106,46 +207,193 @@ export const ExplorePage: React.FC = () => {
     }
   }, [selectedPlaceId]);
 
-  // Categories list covering full taxonomy
-  const categories = useMemo(
-    () => [
-      { label: 'All Categories', value: 'ALL' },
-      // Healthcare
-      { label: 'Hospitals', value: 'HOSPITAL' },
-      { label: 'Clinics', value: 'CLINIC' },
-      { label: 'Doctors / Clinics', value: 'DOCTORS' },
-      { label: 'Medical Centres', value: 'MEDICAL_CENTRE' },
-      { label: 'Diagnostic Centres', value: 'DIAGNOSTIC_CENTRE' },
-      // Education
-      { label: 'Colleges', value: 'COLLEGE' },
-      { label: 'Universities', value: 'UNIVERSITY' },
-      { label: 'Schools', value: 'SCHOOL' },
-      { label: 'Libraries', value: 'LIBRARY' },
-      // Transport
-      { label: 'Railway Stations', value: 'RAILWAY_STATION' },
-      { label: 'Metro Stations', value: 'METRO_STATION' },
-      { label: 'Bus Stations', value: 'BUS_STATION' },
-      { label: 'Airports', value: 'AIRPORT' },
-      { label: 'Transit Terminals', value: 'TRANSIT_STATION' },
-      // Food & Hospitality
-      { label: 'Restaurants', value: 'RESTAURANT' },
-      { label: 'Cafes', value: 'CAFE' },
-      { label: 'Hotels', value: 'HOTEL' },
-      // Shopping
-      { label: 'Shopping Malls', value: 'SHOPPING_MALL' },
-      { label: 'Supermarkets', value: 'SUPERMARKET' },
-      { label: 'Markets', value: 'MARKET' },
-      // Public Facilities
-      { label: 'Government Offices', value: 'PUBLIC_OFFICE' },
-      { label: 'Public Parks', value: 'PARK' },
-      { label: 'Community Centres', value: 'COMMUNITY_CENTRE' },
-      { label: 'Public Buildings', value: 'PUBLIC_BUILDING' },
-      // Other
-      { label: 'Theaters', value: 'THEATER' },
-      { label: 'Retail', value: 'RETAIL' },
-    ],
-    []
+  // Synchronize AI recommendations & resolve target venue from navigation/URL
+  useEffect(() => {
+    const rawTargetPlaceId = searchParams.get('placeId');
+    const targetPlaceId = rawTargetPlaceId && rawTargetPlaceId.trim() ? rawTargetPlaceId.trim() : null;
+    const isAiRec = searchParams.get('aiRec') === 'true';
+    const navState = location.state as LocationNavState | null;
+
+    // Helper: validate numeric coordinates on Place
+    const hasValidCoordinates = (p: unknown): p is Place => {
+      return Boolean(
+        p &&
+        typeof p === 'object' &&
+        typeof (p as Place).id === 'string' &&
+        typeof (p as Place).latitude === 'number' &&
+        typeof (p as Place).longitude === 'number' &&
+        !isNaN((p as Place).latitude) &&
+        !isNaN((p as Place).longitude)
+      );
+    };
+
+    // 1. Process structured recommendations from React Router location.state
+    // Prioritize allRecommendations, fall back to aiRecommendations or aiRecommendation
+    const incomingList: RecommendationNavItem[] =
+      Array.isArray(navState?.allRecommendations) && navState.allRecommendations.length > 0
+        ? navState.allRecommendations
+        : Array.isArray(navState?.aiRecommendations) && navState.aiRecommendations.length > 0
+          ? navState.aiRecommendations
+          : navState?.aiRecommendation
+            ? [navState.aiRecommendation]
+            : [];
+
+    // Deduplicate valid incoming recommendations by placeId
+    const validRecsMap = new Map<string, RecommendationNavItem>();
+    for (const item of incomingList) {
+      if (item && typeof item === 'object' && typeof item.placeId === 'string') {
+        const pid = item.placeId.trim();
+        if (pid && !validRecsMap.has(pid)) {
+          const matchReason =
+            typeof item.matchReason === 'string' && item.matchReason.trim()
+              ? item.matchReason.trim()
+              : undefined;
+          const placeName =
+            typeof item.placeName === 'string' && item.placeName.trim()
+              ? item.placeName.trim()
+              : item.place?.name?.trim() || undefined;
+          const evidenceLevel =
+            typeof item.evidenceLevel === 'string' && item.evidenceLevel.trim()
+              ? item.evidenceLevel.trim()
+              : undefined;
+
+          validRecsMap.set(pid, {
+            placeId: pid,
+            placeName,
+            matchReason,
+            evidenceLevel,
+            place: item.place,
+          });
+        }
+      }
+    }
+
+    // If targetPlaceId is in URL with aiRec=true, ensure it is registered in validRecsMap
+    if (isAiRec && targetPlaceId && !validRecsMap.has(targetPlaceId)) {
+      const singleNav =
+        navState?.aiRecommendation?.placeId?.trim() === targetPlaceId
+          ? navState.aiRecommendation
+          : undefined;
+
+      const matchReason =
+        typeof singleNav?.matchReason === 'string' && singleNav.matchReason.trim()
+          ? singleNav.matchReason.trim()
+          : undefined;
+      const placeName =
+        typeof singleNav?.placeName === 'string' && singleNav.placeName.trim()
+          ? singleNav.placeName.trim()
+          : singleNav?.place?.name?.trim() || undefined;
+      const evidenceLevel =
+        typeof singleNav?.evidenceLevel === 'string' && singleNav.evidenceLevel.trim()
+          ? singleNav.evidenceLevel.trim()
+          : undefined;
+
+      validRecsMap.set(targetPlaceId, {
+        placeId: targetPlaceId,
+        placeName,
+        matchReason,
+        evidenceLevel,
+        place: singleNav?.place,
+      });
+    }
+
+    // Register all valid recommendations in aiRecommendations state
+    if (validRecsMap.size > 0) {
+      const recItems: AiMapRecommendationItem[] = Array.from(validRecsMap.values()).map((r) => ({
+        placeId: r.placeId,
+        placeName: r.placeName,
+        matchReason: r.matchReason,
+        evidenceLevel: r.evidenceLevel,
+      }));
+      setAiRecommendations(recItems);
+    } else if (!isAiRec) {
+      setAiRecommendations((prev) => (prev.length > 0 ? [] : prev));
+      aiResolvedPlacesRef.current = [];
+    }
+
+    // 2. Add any embedded places with valid coordinates directly to places list
+    const embeddedPlaces = Array.from(validRecsMap.values())
+      .map((r) => r.place)
+      .filter(hasValidCoordinates);
+
+    if (embeddedPlaces.length > 0) {
+      embeddedPlaces.forEach((sp) => {
+        if (!aiResolvedPlacesRef.current.some((p) => p.id === sp.id)) {
+          aiResolvedPlacesRef.current.push(sp);
+        }
+      });
+      setPlaces((prev) => {
+        const existingIds = new Set(prev.map((p) => p.id));
+        const newPlaces = embeddedPlaces.filter((p) => !existingIds.has(p.id));
+        return newPlaces.length > 0 ? [...newPlaces, ...prev] : prev;
+      });
+    }
+
+    // 3. Resolve places lacking valid coordinates via placeService.getPlaceById
+    const idsToResolve = new Set<string>();
+    for (const r of validRecsMap.values()) {
+      if (!hasValidCoordinates(r.place)) {
+        idsToResolve.add(r.placeId);
+      }
+    }
+    if (targetPlaceId) {
+      const matchingRec = validRecsMap.get(targetPlaceId);
+      if (!matchingRec || !hasValidCoordinates(matchingRec.place)) {
+        idsToResolve.add(targetPlaceId);
+      }
+    }
+
+    idsToResolve.forEach((id) => {
+      // Check if already in aiResolvedPlacesRef
+      const alreadyResolved = aiResolvedPlacesRef.current.find((p) => p.id === id);
+      if (alreadyResolved) {
+        setPlaces((curr) => (curr.some((p) => p.id === id) ? curr : [alreadyResolved, ...curr]));
+        return;
+      }
+
+      placeService
+        .getPlaceById(id)
+        .then((fetchedPlace) => {
+          if (hasValidCoordinates(fetchedPlace)) {
+            if (!aiResolvedPlacesRef.current.some((p) => p.id === fetchedPlace.id)) {
+              aiResolvedPlacesRef.current.push(fetchedPlace);
+            }
+            setPlaces((curr) => {
+              if (curr.some((p) => p.id === fetchedPlace.id)) return curr;
+              return [fetchedPlace, ...curr];
+            });
+            // Update placeName in aiRecommendations if previously missing
+            setAiRecommendations((currRecs) =>
+              currRecs.map((rec) =>
+                rec.placeId === fetchedPlace.id && !rec.placeName
+                  ? { ...rec, placeName: fetchedPlace.name }
+                  : rec
+              )
+            );
+          } else {
+            console.warn('Fetched place lacks valid numeric coordinates:', id, fetchedPlace);
+          }
+        })
+        .catch((err) => {
+          console.warn('Could not resolve place by placeId:', id, err);
+        });
+    });
+
+    // 4. Select target place if specified in URL
+    if (targetPlaceId) {
+      setSelectedPlaceId(targetPlaceId);
+    }
+  }, [searchParams, location.state]);
+
+  const selectedAiRec = useMemo(
+    () => (selectedPlaceId ? aiRecMap.get(selectedPlaceId) || null : null),
+    [selectedPlaceId, aiRecMap]
   );
+
+  // Synchronized Categories: Dynamically built from backend registry + historical deprecated support
+  const categories = useMemo<CategoryOption[]>(() => {
+    return syncCategories(backendCategories, true);
+  }, [backendCategories]);
 
   // Query Places from Backend
   const loadPlaces = useCallback(async () => {
@@ -154,31 +402,77 @@ export const ExplorePage: React.FC = () => {
 
     try {
       if (isNearbyActive && userLocation) {
-        // PostGIS Nearby Search with optional category filter
-        const data = await placeService.getNearbyPlaces({
-          lat: userLocation.lat,
-          lng: userLocation.lng,
-          radiusMeters: radiusMeters,
-          category: selectedCategory !== 'ALL' ? selectedCategory : undefined,
-          page: currentPage,
-          size: pageSize,
-        });
-        setPlaces(data.content);
-        setPageMetadata(data.page);
+        if (isLiveDiscoveryMode) {
+          // Live Dynamic Discovery via OpenStreetMap and Provider Engine
+          const discoveryData = await placeService.discoverPlaces({
+            lat: userLocation.lat,
+            lng: userLocation.lng,
+            radius: clampRadius(radiusMeters),
+            category: selectedCategory !== 'ALL' ? selectedCategory : undefined,
+            forceLive: isForceLive,
+            limit: 50,
+          });
+          const normalized = normalizeAnyPlacesResponse(discoveryData, currentPage, pageSize);
+          setNormalizedResult(normalized);
+          const combined = mergeAndDeduplicatePlaces(normalized.items, aiResolvedPlacesRef.current);
+          setPlaces(combined);
+          if (normalized.springPage) {
+            setPageMetadata(normalized.springPage);
+          }
+        } else {
+          // PostGIS Nearby Search with optional category filter
+          const data = await placeService.getNearbyPlaces({
+            lat: userLocation.lat,
+            lng: userLocation.lng,
+            radiusMeters: clampRadius(radiusMeters),
+            category: selectedCategory !== 'ALL' ? selectedCategory : undefined,
+            page: currentPage,
+            size: pageSize,
+          });
+          const normalized = normalizeAnyPlacesResponse(data, currentPage, pageSize);
+          setNormalizedResult(normalized);
+          const combined = mergeAndDeduplicatePlaces(normalized.items, aiResolvedPlacesRef.current);
+          setPlaces(combined);
+          if (normalized.springPage) {
+            setPageMetadata(normalized.springPage);
+          }
+        }
       } else {
-        // Standard Discovery Search
-        const data = await placeService.getPlaces({
-          q: searchQuery.trim() || undefined,
-          category: selectedCategory !== 'ALL' ? selectedCategory : undefined,
-          city: cityFilter.trim() || undefined,
-          state: stateFilter.trim() || undefined,
-          features: selectedFeatures.length > 0 ? selectedFeatures : undefined,
-          page: currentPage,
-          size: pageSize,
-          sort: 'name,asc',
-        });
-        setPlaces(data.content);
-        setPageMetadata(data.page);
+        // Standard Search: Supports Live Discovery if enabled and user supplied query/city
+        if (isLiveDiscoveryMode && (searchQuery.trim() || cityFilter.trim())) {
+          const discoveryData = await placeService.discoverPlaces({
+            q: searchQuery.trim() || undefined,
+            city: cityFilter.trim() || undefined,
+            category: selectedCategory !== 'ALL' ? selectedCategory : undefined,
+            forceLive: isForceLive,
+            limit: 50,
+          });
+          const normalized = normalizeAnyPlacesResponse(discoveryData, currentPage, pageSize);
+          setNormalizedResult(normalized);
+          const combined = mergeAndDeduplicatePlaces(normalized.items, aiResolvedPlacesRef.current);
+          setPlaces(combined);
+          if (normalized.springPage) {
+            setPageMetadata(normalized.springPage);
+          }
+        } else {
+          const data = await placeService.getPlaces({
+            q: searchQuery.trim() || undefined,
+            category: selectedCategory !== 'ALL' ? selectedCategory : undefined,
+            city: cityFilter.trim() || undefined,
+            state: stateFilter.trim() || undefined,
+            features: selectedFeatures.length > 0 ? selectedFeatures : undefined,
+            page: currentPage,
+            size: pageSize,
+            sort: 'name,asc',
+          });
+          const normalized = normalizeAnyPlacesResponse(data, currentPage, pageSize);
+          setNormalizedResult(normalized);
+          const combined = mergeAndDeduplicatePlaces(normalized.items, aiResolvedPlacesRef.current);
+          setPlaces(combined);
+          if (normalized.springPage) {
+            setPageMetadata(normalized.springPage);
+          }
+        }
       }
     } catch (err: unknown) {
       console.error('Failed to load places from API:', err);
@@ -187,7 +481,20 @@ export const ExplorePage: React.FC = () => {
     } finally {
       setIsLoading(false);
     }
-  }, [isNearbyActive, userLocation, radiusMeters, searchQuery, selectedCategory, cityFilter, stateFilter, selectedFeatures, currentPage, pageSize]);
+  }, [
+    isNearbyActive,
+    userLocation,
+    radiusMeters,
+    isLiveDiscoveryMode,
+    isForceLive,
+    searchQuery,
+    selectedCategory,
+    cityFilter,
+    stateFilter,
+    selectedFeatures,
+    currentPage,
+    pageSize,
+  ]);
 
   // Trigger query on parameter change
   useEffect(() => {
@@ -249,6 +556,68 @@ export const ExplorePage: React.FC = () => {
     setCurrentPage(0);
   };
 
+  const handleClearSelectedLocation = useCallback(() => {
+    setSelectedLocation(null);
+    setCityInput('');
+    setCityFilter('');
+    setStateInput('');
+    setStateFilter('');
+    setCurrentPage(0);
+    const newParams: Record<string, string> = {};
+    if (searchQuery.trim()) newParams.q = searchQuery.trim();
+    if (selectedCategory !== 'ALL') newParams.category = selectedCategory;
+    setSearchParams(newParams);
+  }, [searchQuery, selectedCategory, setSearchParams]);
+
+  // Map-Click Discovery Handlers
+  const handleMapClick = useCallback((coords: { lat: number; lng: number }) => {
+    if (!isValidCoordinate(coords.lat, coords.lng)) return;
+    setClickedLocation(coords);
+    setSelectedPlaceId(null);
+  }, []);
+
+  const handleSearchClickedLocation = useCallback(async (coords: { lat: number; lng: number }, radius: number) => {
+    if (!isValidCoordinate(coords.lat, coords.lng)) return;
+    if (isSearchThrottled(lastClickSearchTimestampRef.current, 800)) return;
+    lastClickSearchTimestampRef.current = Date.now();
+    setIsMapClickSearching(true);
+    setIsLoading(true);
+    setApiError(null);
+    try {
+      const discoveryData = await placeService.discoverPlaces({
+        lat: coords.lat,
+        lng: coords.lng,
+        radius: clampRadius(radius),
+        category: selectedCategory !== 'ALL' ? selectedCategory : undefined,
+        forceLive: isForceLive,
+        limit: 50,
+      });
+      const normalized = normalizeAnyPlacesResponse(discoveryData, 0, 50);
+      setNormalizedResult(normalized);
+      const combined = mergeAndDeduplicatePlaces(normalized.items, aiResolvedPlacesRef.current);
+      setPlaces(combined);
+      if (normalized.springPage) setPageMetadata(normalized.springPage);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Discovery failed.';
+      setApiError(msg);
+    } finally {
+      setIsMapClickSearching(false);
+      setIsLoading(false);
+    }
+  }, [selectedCategory, isForceLive]);
+
+  const handleClearClickedLocation = useCallback(() => {
+    setClickedLocation(null);
+  }, []);
+
+  const handleClearAiRecommendations = useCallback(() => {
+    setAiRecommendations([]);
+    aiResolvedPlacesRef.current = [];
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.delete('aiRec');
+    setSearchParams(nextParams, { replace: true, state: {} });
+  }, [searchParams, setSearchParams]);
+
   const handleResetFilters = () => {
     setSearchInput('');
     setCityInput('');
@@ -260,11 +629,19 @@ export const ExplorePage: React.FC = () => {
     setSelectedFeatures([]);
     setIsNearbyActive(false);
     setUserLocation(null);
+    setRadiusMeters(5000);
+    setIsLiveDiscoveryMode(true);
+    setIsForceLive(false);
     setGeoError(null);
     setGeoSuccessMessage(null);
     setSelectedPlaceId(null);
+    setSelectedLocation(null);
+    setAiRecommendations([]);
+    aiResolvedPlacesRef.current = [];
+    setClickedLocation(null);
+    setIsMapClickSearching(false);
     setCurrentPage(0);
-    setSearchParams({});
+    setSearchParams({}, { replace: true, state: {} });
   };
 
   const handleSearchSubmit = (e: React.FormEvent) => {
@@ -276,6 +653,22 @@ export const ExplorePage: React.FC = () => {
     setSearchQuery(trimmedQuery);
     setCityFilter(trimmedCity);
     setStateFilter(trimmedState);
+
+    if (trimmedCity || trimmedState) {
+      setSelectedLocation((prev) => {
+        if (prev && prev.city === trimmedCity) {
+          return { ...prev, state: trimmedState || prev.state };
+        }
+        return {
+          city: trimmedCity || null,
+          state: trimmedState || null,
+          lat: null,
+          lng: null,
+        };
+      });
+    } else {
+      setSelectedLocation(null);
+    }
 
     const newParams: Record<string, string> = {};
     if (trimmedQuery) newParams.q = trimmedQuery;
@@ -290,16 +683,40 @@ export const ExplorePage: React.FC = () => {
     setIsLoading(true);
     setApiError(null);
     try {
-      const data = await placeService.getPlacesInViewport({
-        north: bounds.north,
-        south: bounds.south,
-        east: bounds.east,
-        west: bounds.west,
-        category: selectedCategory !== 'ALL' ? selectedCategory : undefined,
-        size: 50,
-      });
-      setPlaces(data.content);
-      setPageMetadata(data.page);
+      if (isLiveDiscoveryMode) {
+        const { lat, lng, radiusMeters: computedRadius } = computeBoundingBoxCenterAndRadius(bounds);
+        const discoveryData = await placeService.discoverPlaces({
+          lat,
+          lng,
+          radius: computedRadius,
+          category: selectedCategory !== 'ALL' ? selectedCategory : undefined,
+          forceLive: isForceLive,
+          limit: 50,
+        });
+        const normalized = normalizeAnyPlacesResponse(discoveryData, 0, 50);
+        setNormalizedResult(normalized);
+        const combined = mergeAndDeduplicatePlaces(normalized.items, aiResolvedPlacesRef.current);
+        setPlaces(combined);
+        if (normalized.springPage) {
+          setPageMetadata(normalized.springPage);
+        }
+      } else {
+        const data = await placeService.getPlacesInViewport({
+          north: bounds.north,
+          south: bounds.south,
+          east: bounds.east,
+          west: bounds.west,
+          category: selectedCategory !== 'ALL' ? selectedCategory : undefined,
+          size: 50,
+        });
+        const normalized = normalizeAnyPlacesResponse(data, 0, 50);
+        setNormalizedResult(normalized);
+        const combined = mergeAndDeduplicatePlaces(normalized.items, aiResolvedPlacesRef.current);
+        setPlaces(combined);
+        if (normalized.springPage) {
+          setPageMetadata(normalized.springPage);
+        }
+      }
     } catch (err: unknown) {
       console.error('Viewport search error:', err);
       setApiError(err instanceof Error ? err.message : 'Failed to search map area.');
@@ -309,26 +726,82 @@ export const ExplorePage: React.FC = () => {
   };
 
   const getCategoryIcon = (category: string) => {
-    switch (category) {
+    const upper = (category || '').toUpperCase().trim();
+    switch (upper) {
+      // Healthcare
       case 'HOSPITAL':
+      case 'CLINIC':
+      case 'DOCTORS':
+      case 'MEDICAL_CENTRE':
+      case 'DIAGNOSTIC_CENTRE':
         return <Building2 className="w-4 h-4 text-rose-600" />;
+      case 'PHARMACY':
+        return <Pill className="w-4 h-4 text-emerald-600" />;
+
+      // Education
       case 'COLLEGE':
+      case 'UNIVERSITY':
+      case 'SCHOOL':
+      case 'EDUCATIONAL_INSTITUTION':
         return <GraduationCap className="w-4 h-4 text-indigo-600" />;
-      case 'TRANSIT_STATION':
+      case 'LIBRARY':
+        return <BookOpen className="w-4 h-4 text-blue-600" />;
+
+      // Transit
+      case 'RAILWAY_STATION':
+      case 'METRO_STATION':
         return <Train className="w-4 h-4 text-emerald-600" />;
+      case 'BUS_STATION':
+        return <Bus className="w-4 h-4 text-emerald-600" />;
+      case 'AIRPORT':
+        return <Plane className="w-4 h-4 text-sky-600" />;
+      case 'TRANSIT_STATION': // Deprecated / Historical
+      case 'PUBLIC_TRANSPORT_TERMINAL':
+        return <Train className="w-4 h-4 text-emerald-700" />;
+
+      // Food & Hospitality
       case 'RESTAURANT':
         return <Utensils className="w-4 h-4 text-amber-600" />;
       case 'CAFE':
         return <Coffee className="w-4 h-4 text-orange-600" />;
-      case 'LIBRARY':
-        return <BookOpen className="w-4 h-4 text-blue-600" />;
+      case 'HOTEL':
+        return <HotelIcon className="w-4 h-4 text-amber-700" />;
+
+      // Shopping
+      case 'SHOPPING_MALL':
+        return <Store className="w-4 h-4 text-cyan-600" />;
+      case 'SUPERMARKET':
+      case 'MARKET':
+        return <Store className="w-4 h-4 text-teal-600" />;
+      case 'RETAIL': // Deprecated / Historical
+        return <Store className="w-4 h-4 text-cyan-700" />;
+
+      // Civic & Amenities
+      case 'PUBLIC_TOILET':
+        return <Bath className="w-4 h-4 text-teal-600" />;
       case 'PARK':
         return <Trees className="w-4 h-4 text-green-600" />;
-      case 'THEATER':
+      case 'PUBLIC_OFFICE':
+      case 'COMMUNITY_CENTRE':
+      case 'PUBLIC_BUILDING':
+        return <Building className="w-4 h-4 text-slate-700" />;
+      case 'PARKING':
+        return <Car className="w-4 h-4 text-blue-600" />;
+
+      // Culture & Tourism
+      case 'MUSEUM':
+        return <Landmark className="w-4 h-4 text-amber-800" />;
+      case 'ATTRACTION':
+        return <Sparkles className="w-4 h-4 text-pink-600" />;
+      case 'THEATER': // Deprecated / Historical
         return <Film className="w-4 h-4 text-purple-600" />;
-      case 'SHOPPING_MALL':
-      case 'RETAIL':
-        return <Store className="w-4 h-4 text-cyan-600" />;
+
+      // Banking
+      case 'BANK':
+        return <Building className="w-4 h-4 text-emerald-700" />;
+      case 'ATM':
+        return <CreditCard className="w-4 h-4 text-blue-700" />;
+
       default:
         return <Landmark className="w-4 h-4 text-slate-600" />;
     }
@@ -346,6 +819,13 @@ export const ExplorePage: React.FC = () => {
     () => places.find((p) => p.id === selectedPlaceId) || null,
     [places, selectedPlaceId]
   );
+
+  const isDiscoveryMode = normalizedResult?.mode === 'DISCOVERY';
+  const effectiveTotalPages = isDiscoveryMode ? normalizedResult.totalPages : pageMetadata.totalPages;
+  const effectiveCurrentPage = isDiscoveryMode ? normalizedResult.currentPage : currentPage;
+  const effectiveTotalElements = isDiscoveryMode ? normalizedResult.totalItems : pageMetadata.totalElements;
+  const canGoPrevious = isDiscoveryMode ? normalizedResult.hasPreviousPage : currentPage > 0;
+  const canGoNext = isDiscoveryMode ? normalizedResult.hasNextPage : currentPage < pageMetadata.totalPages - 1;
 
   return (
     <PageLayout className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
@@ -396,44 +876,55 @@ export const ExplorePage: React.FC = () => {
       {/* Quick Category Filter Bar                                             */}
       {/* --------------------------------------------------------------------- */}
       <div className="flex items-center gap-2 overflow-x-auto pb-2 mb-4 scrollbar-none" role="tablist" aria-label="Category Filters">
-        {[
-          { label: 'All Categories', value: 'ALL', icon: <Landmark className="w-3.5 h-3.5" /> },
-          { label: 'Hospitals & Clinics', value: 'HOSPITAL', icon: <Building2 className="w-3.5 h-3.5" /> },
-          { label: 'Colleges & Universities', value: 'COLLEGE', icon: <GraduationCap className="w-3.5 h-3.5" /> },
-          { label: 'Transit Hubs', value: 'TRANSIT_STATION', icon: <Train className="w-3.5 h-3.5" /> },
-          { label: 'Restaurants & Dining', value: 'RESTAURANT', icon: <Utensils className="w-3.5 h-3.5" /> },
-          { label: 'Cafes & Workspaces', value: 'CAFE', icon: <Coffee className="w-3.5 h-3.5" /> },
-          { label: 'Malls & Retail', value: 'SHOPPING_MALL', icon: <Store className="w-3.5 h-3.5" /> },
-          { label: 'Parks & Recreation', value: 'PARK', icon: <Trees className="w-3.5 h-3.5" /> },
-        ].map((c) => {
-          const isSelected = selectedCategory === c.value;
-          return (
+        {isCategoriesLoading && backendCategories.length === 0 ? (
+          <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-500 whitespace-nowrap">
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-[#0F766E]" />
+            <span>Loading categories...</span>
+          </div>
+        ) : (
+          categories.map((c) => {
+            const isSelected = selectedCategory === c.value;
+            return (
+              <button
+                key={c.value}
+                type="button"
+                role="tab"
+                aria-selected={isSelected}
+                onClick={() => {
+                  setSelectedCategory(c.value);
+                  setCurrentPage(0);
+                  const newParams: Record<string, string> = {};
+                  if (searchInput.trim()) newParams.q = searchInput.trim();
+                  if (c.value !== 'ALL') newParams.category = c.value;
+                  if (cityInput.trim()) newParams.city = cityInput.trim();
+                  if (stateInput.trim()) newParams.state = stateInput.trim();
+                  setSearchParams(newParams);
+                }}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition-all cursor-pointer ${
+                  isSelected
+                    ? 'bg-[#102A43] text-white shadow-xs'
+                    : 'bg-white text-[#486581] border border-[#D9E2EC] hover:bg-slate-50 hover:text-[#102A43]'
+                }`}
+              >
+                {getCategoryIcon(c.value)}
+                <span>{c.label}</span>
+              </button>
+            );
+          })
+        )}
+
+        {categoriesError && (
+          <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs whitespace-nowrap shrink-0">
+            <span>Categories offline</span>
             <button
-              key={c.value}
               type="button"
-              role="tab"
-              aria-selected={isSelected}
-              onClick={() => {
-                setSelectedCategory(c.value);
-                setCurrentPage(0);
-                const newParams: Record<string, string> = {};
-                if (searchInput.trim()) newParams.q = searchInput.trim();
-                if (c.value !== 'ALL') newParams.category = c.value;
-                if (cityInput.trim()) newParams.city = cityInput.trim();
-                if (stateInput.trim()) newParams.state = stateInput.trim();
-                setSearchParams(newParams);
-              }}
-              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition-all cursor-pointer ${
-                isSelected
-                  ? 'bg-[#102A43] text-white shadow-xs'
-                  : 'bg-white text-[#486581] border border-[#D9E2EC] hover:bg-slate-50 hover:text-[#102A43]'
-              }`}
+              onClick={() => loadCategories()}
+              className="font-bold underline hover:text-amber-950 cursor-pointer"
             >
-              {c.icon}
-              <span>{c.label}</span>
+              Retry
             </button>
-          );
-        })}
+          </div>
+        )}
       </div>
 
       {/* --------------------------------------------------------------------- */}
@@ -455,7 +946,7 @@ export const ExplorePage: React.FC = () => {
               )}
             </div>
             <div>
-              <h3 className="text-xs font-bold text-[#102A43] flex items-center gap-1.5">
+              <h3 className="text-xs font-bold text-[#102A43] flex items-center gap-1.5 flex-wrap">
                 <span>{isNearbyActive ? 'Nearby Places Around Your Device' : 'Discover Places Near You'}</span>
                 {isNearbyActive && (
                   <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800">
@@ -463,16 +954,63 @@ export const ExplorePage: React.FC = () => {
                     GPS Active
                   </span>
                 )}
+                {isLiveDiscoveryMode && (
+                  <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-teal-100 text-teal-800 border border-teal-200">
+                    <Sparkles className="w-2.5 h-2.5 text-teal-600" />
+                    OSM Live Discovery
+                  </span>
+                )}
               </h3>
               <p className="text-[11px] text-[#486581]">
                 {isNearbyActive && userLocation
-                  ? `Showing venues within ${(radiusMeters / 1000).toFixed(0)} km of detected coordinates${userLocation.accuracy ? ` (±${Math.round(userLocation.accuracy)}m accuracy)` : ''}`
+                  ? `Showing venues within ${(radiusMeters / 1000).toFixed(0)} km of detected coordinates${userLocation.accuracy ? ` (±${Math.round(userLocation.accuracy)}m accuracy)` : ''}${isLiveDiscoveryMode ? ' • Live OpenStreetMap enabled' : ''}`
                   : 'Detect phone GPS or browser geolocation with 1 tap to explore nearby venues'}
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Live Discovery Engine Toggle */}
+            <button
+              type="button"
+              onClick={() => {
+                setIsLiveDiscoveryMode((prev) => !prev);
+                setCurrentPage(0);
+              }}
+              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer border ${
+                isLiveDiscoveryMode
+                  ? 'bg-teal-50 text-teal-800 border-teal-300 shadow-2xs'
+                  : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+              }`}
+              title="Toggle live OpenStreetMap venue discovery"
+            >
+              <Sparkles className={`w-3.5 h-3.5 ${isLiveDiscoveryMode ? 'text-teal-600 animate-pulse' : 'text-slate-400'}`} />
+              <span>Live OSM {isLiveDiscoveryMode ? 'ON' : 'OFF'}</span>
+            </button>
+
+            {isNearbyActive && (
+              <div className="inline-flex items-center gap-1 bg-slate-50 p-1 rounded-xl border border-slate-200">
+                <span className="text-[10px] font-bold text-slate-500 px-1.5 uppercase">Radius:</span>
+                {[1000, 2000, 5000, 10000, 20000].map((r) => (
+                  <button
+                    key={r}
+                    type="button"
+                    onClick={() => {
+                      setRadiusMeters(r);
+                      setCurrentPage(0);
+                    }}
+                    className={`px-2 py-1 rounded-lg text-[10px] font-bold transition-all cursor-pointer ${
+                      radiusMeters === r
+                        ? 'bg-[#0F766E] text-white shadow-2xs'
+                        : 'text-slate-600 hover:bg-slate-200'
+                    }`}
+                  >
+                    {r >= 1000 ? `${r / 1000}km` : `${r}m`}
+                  </button>
+                ))}
+              </div>
+            )}
+
             <button
               type="button"
               onClick={handleUseMyLocation}
@@ -535,6 +1073,29 @@ export const ExplorePage: React.FC = () => {
                 onChange={(val) => {
                   setCityInput(val);
                 }}
+                onSelectLocation={(suggestion: LocationSuggestion) => {
+                  const cityVal = suggestion.city || (suggestion.type === 'CITY' ? suggestion.name : '') || suggestion.displayName || '';
+                  setCityInput(cityVal);
+                  setCityFilter(cityVal);
+                  if (suggestion.state) {
+                    setStateInput(suggestion.state);
+                    setStateFilter(suggestion.state);
+                  }
+                  setSelectedLocation({
+                    city: suggestion.city || suggestion.name || null,
+                    district: suggestion.district || null,
+                    state: suggestion.state || null,
+                    lat: suggestion.latitude ?? null,
+                    lng: suggestion.longitude ?? null,
+                  });
+                  setCurrentPage(0);
+                  const newParams: Record<string, string> = {};
+                  if (searchInput.trim()) newParams.q = searchInput.trim();
+                  if (selectedCategory !== 'ALL') newParams.category = selectedCategory;
+                  if (cityVal) newParams.city = cityVal;
+                  if (suggestion.state) newParams.state = suggestion.state;
+                  setSearchParams(newParams);
+                }}
                 placeholder="City (e.g. Mumbai, Patna)…"
                 aria-label="Filter by city"
               />
@@ -546,6 +1107,28 @@ export const ExplorePage: React.FC = () => {
                 value={stateInput}
                 onChange={(val) => {
                   setStateInput(val);
+                }}
+                onSelectLocation={(suggestion: LocationSuggestion) => {
+                  const stateVal = suggestion.state || suggestion.name || '';
+                  setStateInput(stateVal);
+                  setStateFilter(stateVal);
+                  // State selection resets city/district context and uses only the
+                  // state's own coordinates. Never fall back to a previous city's
+                  // lat/lng — if the state has no coordinates, leave them null.
+                  setSelectedLocation({
+                    city: null,
+                    district: null,
+                    state: stateVal,
+                    lat: suggestion.latitude ?? null,
+                    lng: suggestion.longitude ?? null,
+                  });
+                  setCurrentPage(0);
+                  const newParams: Record<string, string> = {};
+                  if (searchInput.trim()) newParams.q = searchInput.trim();
+                  if (selectedCategory !== 'ALL') newParams.category = selectedCategory;
+                  if (cityInput.trim()) newParams.city = cityInput.trim();
+                  if (stateVal) newParams.state = stateVal;
+                  setSearchParams(newParams);
                 }}
                 placeholder="State (e.g. Maharashtra)…"
                 aria-label="Filter by state"
@@ -645,6 +1228,23 @@ export const ExplorePage: React.FC = () => {
           {/* Active Proximity & Filter Reset */}
           <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-100 text-xs">
             <div className="flex flex-wrap items-center gap-2">
+              {aiRecommendations.length > 0 && (
+                <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-purple-50 border border-purple-200 text-purple-900 font-medium animate-in fade-in duration-150">
+                  <Sparkles className="w-3.5 h-3.5 text-purple-600" />
+                  <span className="font-semibold text-xs text-purple-900">
+                    AI Recommended ({aiRecommendations.length})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleClearAiRecommendations}
+                    className="ml-1 text-purple-600 hover:text-purple-800 p-0.5 rounded cursor-pointer"
+                    title="Clear AI recommendation highlighting"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+
               {isNearbyActive && userLocation && (
                 <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#E8F5F1] border border-[#0F766E]/30 text-[#0F766E] font-medium">
                   <Navigation className="w-3.5 h-3.5 text-[#0F766E]" />
@@ -680,7 +1280,7 @@ export const ExplorePage: React.FC = () => {
                 </div>
               )}
 
-              {(searchQuery || selectedCategory !== 'ALL' || cityFilter || isNearbyActive || selectedFeatures.length > 0) && (
+              {(searchQuery || selectedCategory !== 'ALL' || cityFilter || isNearbyActive || selectedFeatures.length > 0 || aiRecommendations.length > 0) && (
                 <button
                   type="button"
                   onClick={handleResetFilters}
@@ -788,8 +1388,12 @@ export const ExplorePage: React.FC = () => {
                     <h3 className="font-bold text-base text-slate-900 leading-snug">
                       {selectedPlace.name}
                     </h3>
-                    <span className="text-[10px] font-mono px-2 py-0.5 rounded-md bg-teal-50 text-teal-700 border border-teal-200 font-bold">
-                      {selectedPlace.category}
+                    <span className={`text-[10px] font-mono px-2 py-0.5 rounded-md font-bold border ${
+                      isDeprecatedCategory(selectedPlace.category)
+                        ? 'bg-amber-50 text-amber-800 border-amber-200'
+                        : 'bg-teal-50 text-teal-700 border-teal-200'
+                    }`}>
+                      {getCategoryLabel(selectedPlace.category)}
                     </span>
                   </div>
                 </div>
@@ -853,10 +1457,56 @@ export const ExplorePage: React.FC = () => {
             </div>
           )}
 
+          {/* Discovery Status & Provenance Banner */}
+          {!isLoading && !apiError && isDiscoveryMode && normalizedResult?.discoveryMeta && (
+            <div
+              className={`p-4 rounded-2xl border text-xs flex items-center justify-between gap-3 shadow-2xs ${
+                normalizedResult.discoveryMeta.status === 'LIVE_RESULTS'
+                  ? 'bg-emerald-50/80 border-emerald-200 text-emerald-950'
+                  : normalizedResult.discoveryMeta.status === 'LOCAL_FALLBACK'
+                  ? 'bg-blue-50/80 border-blue-200 text-blue-950'
+                  : normalizedResult.discoveryMeta.status === 'PROVIDER_UNAVAILABLE'
+                  ? 'bg-amber-50/80 border-amber-200 text-amber-950'
+                  : 'bg-slate-50 border-slate-200 text-slate-800'
+              }`}
+            >
+              <div className="flex items-center gap-2.5">
+                <Sparkles className="w-4 h-4 text-emerald-600 shrink-0" />
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="font-bold text-sm">
+                      {normalizedResult.discoveryMeta.status === 'LIVE_RESULTS' && 'Live OpenStreetMap Discovery'}
+                      {normalizedResult.discoveryMeta.status === 'LOCAL_FALLBACK' && 'Local Database Fallback'}
+                      {normalizedResult.discoveryMeta.status === 'PROVIDER_UNAVAILABLE' && 'OpenStreetMap Provider Notice'}
+                      {normalizedResult.discoveryMeta.status === 'NO_RESULTS' && 'Discovery Search'}
+                    </span>
+                    <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-white/90 border border-slate-200">
+                      {normalizedResult.discoveryMeta.status}
+                    </span>
+                  </div>
+                  <p className="text-[11px] opacity-80 mt-0.5">
+                    {normalizedResult.discoveryMeta.statusMessage || (
+                      normalizedResult.discoveryMeta.status === 'LIVE_RESULTS'
+                        ? `Discovered ${normalizedResult.discoveryMeta.liveCount} live venues from OpenStreetMap.`
+                        : normalizedResult.discoveryMeta.status === 'LOCAL_FALLBACK'
+                        ? `Showing ${normalizedResult.discoveryMeta.fallbackCount} cached local venues.`
+                        : 'Discovery completed.'
+                    )}
+                  </p>
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Status Header */}
           <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-1 text-xs text-slate-500 px-1">
             <span>
-              Showing <strong>{places.length}</strong> of <strong>{pageMetadata.totalElements}</strong> venues
+              Showing <strong>{places.length}</strong> of <strong>{effectiveTotalElements}</strong> venues
+              {isDiscoveryMode && (
+                <span className="ml-2 font-mono text-[10px] px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold">
+                  Discovery Mode
+                </span>
+              )}
             </span>
             <span>
               Locations indexed with PostGIS coordinates (©{' '}
@@ -963,6 +1613,12 @@ export const ExplorePage: React.FC = () => {
                               {distString}
                             </span>
                           )}
+                          {aiRecMap.has(place.id) && (
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-purple-50 text-purple-700 border border-purple-200 flex items-center gap-1">
+                              <Sparkles className="w-2.5 h-2.5 text-purple-600" />
+                              <span>AI Recommended</span>
+                            </span>
+                          )}
                         </div>
                         <p className="text-xs text-[#486581] flex items-center gap-1 mt-1">
                           <MapPin className="w-3 h-3 text-[#0F766E] shrink-0" />
@@ -976,8 +1632,12 @@ export const ExplorePage: React.FC = () => {
                     </div>
 
                     <div className="flex flex-col items-end gap-1 shrink-0">
-                      <span className="text-[10px] font-mono font-bold px-2.5 py-1 rounded-lg bg-[#F7F9FC] text-[#486581] border border-[#D9E2EC]">
-                        {place.category}
+                      <span className={`text-[10px] font-mono font-bold px-2.5 py-1 rounded-lg border ${
+                        isDeprecatedCategory(place.category)
+                          ? 'bg-amber-50 text-amber-800 border-amber-200'
+                          : 'bg-[#F7F9FC] text-[#486581] border-[#D9E2EC]'
+                      }`}>
+                        {getCategoryLabel(place.category)}
                       </span>
                       {place.sourceName === 'OPEN_STREET_MAP' && (
                         <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200" title="Source: OpenStreetMap (ODbL)">
@@ -1018,7 +1678,20 @@ export const ExplorePage: React.FC = () => {
                       Coords: {place.latitude.toFixed(4)}, {place.longitude.toFixed(4)}
                     </span>
                     <span className="text-[#0F766E] font-bold text-xs hover:underline flex items-center gap-1">
-                      <span>View Verified Profile</span>
+                      <span>{(() => {
+                        // "View Verified Profile" only when at least one AVAILABLE feature
+                        // has a valid lastVerifiedAt within the 180-day freshness threshold.
+                        const FRESHNESS_DAYS = 180;
+                        const freshCutoff = new Date();
+                        freshCutoff.setDate(freshCutoff.getDate() - FRESHNESS_DAYS);
+                        const hasVerified = place.features?.some(
+                          (f) =>
+                            f.status === 'AVAILABLE' &&
+                            f.lastVerifiedAt != null &&
+                            new Date(f.lastVerifiedAt) > freshCutoff
+                        );
+                        return hasVerified ? 'View Verified Profile' : 'View Venue Profile';
+                      })()}</span>
                       <ArrowRight className="w-3.5 h-3.5" />
                     </span>
                   </div>
@@ -1027,12 +1700,12 @@ export const ExplorePage: React.FC = () => {
             })}
 
           {/* Pagination Controls */}
-          {!isLoading && !apiError && pageMetadata.totalPages > 1 && (
+          {!isLoading && !apiError && effectiveTotalPages > 1 && (
             <div className="flex items-center justify-between p-4 bg-white rounded-2xl border border-slate-200 text-xs">
               <button
                 type="button"
                 onClick={() => setCurrentPage((p) => Math.max(0, p - 1))}
-                disabled={currentPage === 0}
+                disabled={!canGoPrevious}
                 className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:pointer-events-none cursor-pointer"
               >
                 <ChevronLeft className="w-3.5 h-3.5" />
@@ -1040,13 +1713,14 @@ export const ExplorePage: React.FC = () => {
               </button>
 
               <span className="text-slate-600 font-medium">
-                Page {currentPage + 1} of {pageMetadata.totalPages}
+                Page {effectiveCurrentPage + 1} of {effectiveTotalPages}
+                {isDiscoveryMode && ' (Discovered)'}
               </span>
 
               <button
                 type="button"
-                onClick={() => setCurrentPage((p) => Math.min(pageMetadata.totalPages - 1, p + 1))}
-                disabled={currentPage >= pageMetadata.totalPages - 1}
+                onClick={() => setCurrentPage((p) => Math.min(effectiveTotalPages - 1, p + 1))}
+                disabled={!canGoNext}
                 className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:pointer-events-none cursor-pointer"
               >
                 <span>Next</span>
@@ -1064,9 +1738,19 @@ export const ExplorePage: React.FC = () => {
               <PlaceMap
                 places={places}
                 selectedPlaceId={selectedPlaceId}
-                onSelectPlace={(id) => setSelectedPlaceId(id)}
+                onSelectPlace={(id) => { setSelectedPlaceId(id); setClickedLocation(null); }}
                 userLocation={userLocation}
                 onSearchArea={handleSearchArea}
+                selectedLocation={selectedLocation}
+                onClearSelectedLocation={handleClearSelectedLocation}
+                aiRecommendations={aiRecommendations}
+                clickedLocation={clickedLocation}
+                onMapClick={handleMapClick}
+                onSearchClickedLocation={handleSearchClickedLocation}
+                onClearClickedLocation={handleClearClickedLocation}
+                searchRadius={radiusMeters}
+                onRadiusChange={(r) => setRadiusMeters(r)}
+                isSearching={isMapClickSearching}
               />
 
               {/* Selected Place Details Drawer */}
@@ -1094,6 +1778,17 @@ export const ExplorePage: React.FC = () => {
                       <X className="w-4 h-4" />
                     </button>
                   </div>
+
+                  {/* AI Recommendation Reason Callout */}
+                  {selectedAiRec && selectedAiRec.matchReason && (
+                    <div className="p-3 rounded-xl bg-purple-50/90 border border-purple-200 text-xs text-purple-900 flex items-start gap-2.5 animate-in fade-in duration-150">
+                      <Sparkles className="w-4 h-4 text-purple-600 shrink-0 mt-0.5" />
+                      <div className="space-y-0.5 min-w-0">
+                        <span className="font-bold text-purple-950 block">AI Recommendation Reason:</span>
+                        <p className="text-[11px] text-purple-800 leading-relaxed italic">{selectedAiRec.matchReason}</p>
+                      </div>
+                    </div>
+                  )}
 
                   {selectedPlace.description && (
                     <p className="text-xs text-[#486581] leading-relaxed">
