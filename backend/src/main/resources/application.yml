@@ -88,6 +88,10 @@ accessmap:
   verification:
     staleness-threshold-days: 180
 
+  # Synthetic Demo Data (excluded from normal public search unless explicitly enabled)
+  demo-data:
+    enabled: ${DEMO_DATA_ENABLED:false}
+
   # ---------------------------------------------------------------------------
   # OpenStreetMap / Overpass API Integration
   # ---------------------------------------------------------------------------

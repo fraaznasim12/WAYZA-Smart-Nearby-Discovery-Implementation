@@ -19,6 +19,14 @@ import java.util.stream.Collectors;
 @Service
 public class IndianLocationService {
 
+    public record ResolvedLocation(
+            String cityName,
+            String districtName,
+            String stateName,
+            Double latitude,
+            Double longitude
+    ) {}
+
     private record AdminLocation(
             String cityName,
             String districtName,
@@ -83,6 +91,7 @@ public class IndianLocationService {
 
             // Maharashtra
             new AdminLocation("Mumbai", "Mumbai Suburban", "Maharashtra", 19.0760, 72.8777),
+            new AdminLocation("Metro City", "Mumbai Suburban", "Maharashtra", 19.0760, 72.8777),
             new AdminLocation("Pune", "Pune", "Maharashtra", 18.5204, 73.8567),
             new AdminLocation("Nagpur", "Nagpur", "Maharashtra", 21.1458, 79.0882),
             new AdminLocation("Thane", "Thane", "Maharashtra", 19.2183, 72.9781),
@@ -311,6 +320,136 @@ public class IndianLocationService {
         results.addAll(cityMatches);
 
         return results.stream().limit(max).collect(Collectors.toList());
+    }
+
+    private static boolean containsWord(String text, String target) {
+        if (text == null || target == null || target.isBlank()) return false;
+        return java.util.regex.Pattern.compile("\\b" + java.util.regex.Pattern.quote(target.trim()) + "\\b", java.util.regex.Pattern.CASE_INSENSITIVE).matcher(text).find();
+    }
+
+    /**
+     * Resolves an authoritative Indian administrative location (City, District, State)
+     * from natural language search text.
+     */
+    public Optional<ResolvedLocation> resolveLocationFromText(String text) {
+        if (text == null || text.isBlank()) {
+            return Optional.empty();
+        }
+        String clean = text.toLowerCase();
+
+        // 1. Check known urban centre aliases (including Romanized and Indian script variants)
+        if (containsWord(clean, "bengaluru") || containsWord(clean, "bangalore") ||
+                clean.contains("बेंगलुरु") || clean.contains("বেঙ্গালুরু") || clean.contains("ବେଙ୍ଗାଲୁରୁ") ||
+                clean.contains("பெங்களூரு") || clean.contains("బెంగళూరు") || clean.contains("બેંગલુરુ") ||
+                clean.contains("ਬੰਗਲੌਰ") || clean.contains("ಬೆಂಗಳೂರು") || clean.contains("ബെംഗളൂരു") || clean.contains("بنگلور")) {
+            return Optional.of(new ResolvedLocation("Bengaluru", "Bengaluru Urban", "Karnataka", 12.9716, 77.5946));
+        }
+        if (clean.contains("metro city")) {
+            return Optional.of(new ResolvedLocation("Metro City", "Mumbai Suburban", "Maharashtra", 19.0760, 72.8777));
+        }
+        if (clean.contains("new delhi") || clean.contains("नई दिल्ली") || clean.contains("নয়াদিল্লি") ||
+                clean.contains("ନୂଆଦିଲ୍ଲୀ") || clean.contains("புது தில்லி") || clean.contains("కొత్త ఢిల్లీ") ||
+                clean.contains("નવી દિલ્હી") || clean.contains("ਨਵੀਂ ਦਿੱਲੀ") || clean.contains("ನವದೆಹಲಿ") ||
+                clean.contains("ന്യൂഡൽഹി") || clean.contains("نئی دہلی")) {
+            return Optional.of(new ResolvedLocation("New Delhi", "New Delhi", "Delhi", 28.6139, 77.2090));
+        }
+        if (containsWord(clean, "delhi") || clean.contains("दिल्ली") || clean.contains("দিল্লি") ||
+                clean.contains("ଦିଲ୍ଲୀ") || clean.contains("டெல்லி") || clean.contains("ఢిల్లీ") ||
+                clean.contains("દિલ્હી") || clean.contains("ਦਿੱਲੀ") || clean.contains("ದೆಹಲಿ") ||
+                clean.contains("ഡൽഹി") || clean.contains("دہلی")) {
+            return Optional.of(new ResolvedLocation("New Delhi", "New Delhi", "Delhi", 28.6139, 77.2090));
+        }
+        if (containsWord(clean, "bombay") || containsWord(clean, "mumbai") ||
+                clean.contains("मुंबई") || clean.contains("মুম্বই") || clean.contains("ମୁମ୍ବାଇ") ||
+                clean.contains("மும்பை") || clean.contains("ముంబై") || clean.contains("મુંબઈ") ||
+                clean.contains("ਮੁੰਬਈ") || clean.contains("ಮುಂಬೈ") || clean.contains("മുംബൈ") || clean.contains("ممبئی")) {
+            return Optional.of(new ResolvedLocation("Mumbai", "Mumbai Suburban", "Maharashtra", 19.0760, 72.8777));
+        }
+        if (containsWord(clean, "calcutta") || containsWord(clean, "kolkata") ||
+                clean.contains("कोलकाता") || clean.contains("কলকাতা") || clean.contains("କୋଲକାତା") ||
+                clean.contains("கொல்கத்தா") || clean.contains("కోల్‌కతా") || clean.contains("કોલકાતા") ||
+                clean.contains("ਕੋਲਕਾਤਾ") || clean.contains("ಕೊಲ್ಕತ್ತಾ") || clean.contains("കൊൽക്കത്ത") || clean.contains("کولکتہ")) {
+            return Optional.of(new ResolvedLocation("Kolkata", "Kolkata", "West Bengal", 22.5726, 88.3639));
+        }
+        if (containsWord(clean, "madras") || containsWord(clean, "chennai") ||
+                clean.contains("चेन्नई") || clean.contains("চেন্নাই") || clean.contains("ଚେନ୍ନାଇ") ||
+                clean.contains("சென்னை") || clean.contains("చెన్నై") || clean.contains("ચેન્નાઈ") ||
+                clean.contains("ਚੇਨਈ") || clean.contains("ಚೆನ್ನೈ") || clean.contains("ചെന്നൈ") || clean.contains("چینئی")) {
+            return Optional.of(new ResolvedLocation("Chennai", "Chennai", "Tamil Nadu", 13.0827, 80.2707));
+        }
+        if (containsWord(clean, "hyderabad") ||
+                clean.contains("हैदराबाद") || clean.contains("হায়দ্রাবাদ") || clean.contains("ହାଇଦ୍ରାବାଦ") ||
+                clean.contains("ஹைதராபாத்") || clean.contains("హైదరాబాద్") || clean.contains("હૈદરાબાદ") ||
+                clean.contains("ਹੈਦਰਾਬਾਦ") || clean.contains("ಹೈದರಾಬಾದ್") || clean.contains("ഹൈദരാബാദ്") || clean.contains("حیدرآباد")) {
+            return Optional.of(new ResolvedLocation("Hyderabad", "Hyderabad", "Telangana", 17.3850, 78.4867));
+        }
+        if (containsWord(clean, "pune") ||
+                clean.contains("पुणे") || clean.contains("পুনে") || clean.contains("ପୁଣେ") ||
+                clean.contains("புனே") || clean.contains("పూణే") || clean.contains("પુણે") ||
+                clean.contains("ਪੁਣੇ") || clean.contains("ಪುಣೆ") || clean.contains("പൂനെ") || clean.contains("پونے")) {
+            return Optional.of(new ResolvedLocation("Pune", "Pune", "Maharashtra", 18.5204, 73.8567));
+        }
+        if (containsWord(clean, "ahmedabad") ||
+                clean.contains("अहमदाबाद") || clean.contains("আহমেদাবাদ") || clean.contains("ଅହମ୍ମଦାବାଦ") ||
+                clean.contains("அகமதாபாத்") || clean.contains("అహ్మదాబాద్") || clean.contains("અમદાવાદ") ||
+                clean.contains("ਅਹਿਮਦਾਬਾਦ") || clean.contains("ಅಹಮದಾಬಾದ್") || clean.contains("അഹമ്മദാബാദ്") || clean.contains("احمد آباد")) {
+            return Optional.of(new ResolvedLocation("Ahmedabad", "Ahmedabad", "Gujarat", 23.0225, 72.5714));
+        }
+        if (containsWord(clean, "bhubaneswar") || containsWord(clean, "bhubaneshwar") ||
+                clean.contains("भुवनेश्वर") || clean.contains("ଭୁବନେଶ୍ୱର") || clean.contains("ভুবনেশ্বর") ||
+                clean.contains("புவனேஸ்வர்") || clean.contains("భువనేశ్వర్") || clean.contains("ਭੁਵਨੇਸ਼ਵਰ") ||
+                clean.contains("ಭುವನೇಶ್ವರ") || clean.contains("ഭുവനേശ്വർ") || clean.contains("بھوبنیشور")) {
+            return Optional.of(new ResolvedLocation("Bhubaneswar", "Khordha", "Odisha", 20.2961, 85.8245));
+        }
+        if (containsWord(clean, "patna") ||
+                clean.contains("पटना") || clean.contains("পাটনা") || clean.contains("ପାଟନା") ||
+                clean.contains("பாட்னா") || clean.contains("పాట్నా") || clean.contains("પટના") ||
+                clean.contains("ਪਟਨਾ") || clean.contains("ಪಾಟ್ನಾ") || clean.contains("പാറ്റ്ന") || clean.contains("پٹنہ")) {
+            return Optional.of(new ResolvedLocation("Patna", "Patna", "Bihar", 25.5941, 85.1376));
+        }
+        if (containsWord(clean, "amritsar") ||
+                clean.contains("अमृतसर") || clean.contains("ਅੰਮ੍ਰਿਤਸਰ") || clean.contains("অমৃতসর") ||
+                clean.contains("ଅମୃତସର") || clean.contains("அமிர்தசரஸ்") || clean.contains("అమృత్‌సర్") ||
+                clean.contains("અમૃતસર") || clean.contains("ಅಮೃತಸರ") || clean.contains("അമൃതസരസ്") || clean.contains("امرتسر")) {
+            return Optional.of(new ResolvedLocation("Amritsar", "Amritsar", "Punjab", 31.6340, 74.8723));
+        }
+        if (containsWord(clean, "kochi") || containsWord(clean, "cochin") ||
+                clean.contains("कोच्चि") || clean.contains("കൊച്ചി") || clean.contains("কোচি") ||
+                clean.contains("କୋଚି") || clean.contains("கொச்சி") || clean.contains("కొచ్చి") ||
+                clean.contains("કોચી") || clean.contains("ਕੋਚੀ") || clean.contains("ಕೊಚ್ಚಿ") || clean.contains("کوچی")) {
+            return Optional.of(new ResolvedLocation("Kochi", "Ernakulam", "Kerala", 9.9312, 76.2673));
+        }
+
+        // 2. Match Cities in authoritative directory (sorted longest first to avoid partial overlap)
+        List<AdminLocation> sortedCities = CITIES_DIRECTORY.stream()
+                .sorted((a, b) -> Integer.compare(b.cityName().length(), a.cityName().length()))
+                .toList();
+
+        for (AdminLocation c : sortedCities) {
+            if (containsWord(clean, c.cityName())) {
+                return Optional.of(new ResolvedLocation(c.cityName(), c.districtName(), c.stateName(), c.latitude(), c.longitude()));
+            }
+        }
+
+        // 3. Match Districts in directory
+        for (AdminLocation c : sortedCities) {
+            if (containsWord(clean, c.districtName())) {
+                return Optional.of(new ResolvedLocation(null, c.districtName(), c.stateName(), c.latitude(), c.longitude()));
+            }
+        }
+
+        // 4. Match States / UTs in official directory
+        List<StateDto> sortedStates = ALL_STATES_AND_UTS.stream()
+                .sorted((a, b) -> Integer.compare(b.name().length(), a.name().length()))
+                .toList();
+
+        for (StateDto s : sortedStates) {
+            if (containsWord(clean, s.name())) {
+                return Optional.of(new ResolvedLocation(null, null, s.name(), null, null));
+            }
+        }
+
+        return Optional.empty();
     }
 }
 

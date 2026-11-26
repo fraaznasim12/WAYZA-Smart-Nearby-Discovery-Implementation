@@ -10,6 +10,7 @@ import com.accessmap.entity.Place;
 import com.accessmap.entity.User;
 import com.accessmap.exception.BadRequestException;
 import com.accessmap.exception.ResourceNotFoundException;
+import com.accessmap.repository.AccessibilityFeatureRepository;
 import com.accessmap.repository.PlaceRepository;
 import jakarta.persistence.criteria.Predicate;
 import lombok.RequiredArgsConstructor;
@@ -18,6 +19,7 @@ import org.locationtech.jts.geom.Coordinate;
 import org.locationtech.jts.geom.GeometryFactory;
 import org.locationtech.jts.geom.Point;
 import org.locationtech.jts.geom.PrecisionModel;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageImpl;
@@ -26,6 +28,10 @@ import org.springframework.data.jpa.domain.Specification;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import javax.sql.DataSource;
+import java.sql.Connection;
+import java.sql.DatabaseMetaData;
+import java.sql.SQLException;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -41,11 +47,76 @@ import java.util.UUID;
 public class PlaceService {
 
     private final PlaceRepository placeRepository;
+    private final AccessibilityFeatureRepository featureRepository;
     private final org.springframework.core.env.Environment environment;
     private final GeometryFactory geometryFactory = new GeometryFactory(new PrecisionModel(), 4326);
 
+    @Autowired(required = false)
+    private DataSource dataSource;
+
+    public enum DatabaseType {
+        POSTGRESQL,
+        H2,
+        OTHER
+    }
+
+    private volatile DatabaseType detectedDatabaseType = null;
+
+    /**
+     * Identifies the underlying database product using JDBC DatabaseMetaData.
+     * Caches confirmed results. Does NOT cache failed lookups so retries can occur.
+     */
+    public DatabaseType getDatabaseType() {
+        if (detectedDatabaseType != null) {
+            return detectedDatabaseType;
+        }
+        if (dataSource != null) {
+            try (Connection conn = dataSource.getConnection()) {
+                DatabaseMetaData metaData = conn.getMetaData();
+                if (metaData != null) {
+                    String productName = metaData.getDatabaseProductName();
+                    if (productName != null) {
+                        if (productName.equalsIgnoreCase("PostgreSQL")) {
+                            log.info("PostgreSQL database detected via JDBC metadata. Native PostGIS spatial queries enabled.");
+                            detectedDatabaseType = DatabaseType.POSTGRESQL;
+                            return detectedDatabaseType;
+                        } else if (productName.toUpperCase().contains("H2")) {
+                            log.info("H2 database detected via JDBC metadata ({}). In-memory spatial fallback enabled.", productName);
+                            detectedDatabaseType = DatabaseType.H2;
+                            return detectedDatabaseType;
+                        } else {
+                            log.warn("Database product '{}' detected via JDBC metadata. It is neither PostgreSQL nor H2.", productName);
+                            detectedDatabaseType = DatabaseType.OTHER;
+                            return detectedDatabaseType;
+                        }
+                    }
+                }
+            } catch (SQLException e) {
+                log.warn("Failed to retrieve JDBC DatabaseMetaData for spatial query selection: {}. Will retry on next request.", e.getMessage());
+                // Do not cache failed lookup as confirmed H2 or other database.
+            }
+        }
+        // Fallback resolution when metadata lookup failed or dataSource is null
+        if (environment != null && (environment.matchesProfiles("dev") || environment.matchesProfiles("test"))) {
+            return DatabaseType.H2;
+        }
+        return DatabaseType.OTHER;
+    }
+
+    public void setDataSource(DataSource dataSource) {
+        this.dataSource = dataSource;
+        this.detectedDatabaseType = null;
+    }
+
     @Value("${accessmap.verification.staleness-threshold-days:180}")
     private int stalenessThresholdDays;
+
+    @Value("${accessmap.demo-data.enabled:false}")
+    private boolean demoDataEnabled;
+
+    public boolean isDemoEnabled() {
+        return demoDataEnabled || (environment != null && (environment.matchesProfiles("demo") || environment.matchesProfiles("test")));
+    }
 
     private static final double EARTH_RADIUS_METERS = 6371000.0;
 
@@ -75,16 +146,39 @@ public class PlaceService {
             List<Predicate> predicates = new ArrayList<>();
             predicates.add(cb.isTrue(root.get("isActive")));
 
+            // Never silently mix synthetic demo venues into normal public searches
+            if (!isDemoEnabled()) {
+                Predicate isSyntheticDemo = cb.and(
+                        cb.equal(root.get("sourceName"), "PLATFORM_SEED"),
+                        cb.equal(cb.lower(root.get("city")), "metro city")
+                );
+                predicates.add(cb.not(isSyntheticDemo));
+            }
+
             if (name != null && !name.isBlank()) {
                 String searchPattern = "%" + name.trim().toLowerCase() + "%";
                 predicates.add(cb.or(
                         cb.like(cb.lower(root.get("name")), searchPattern),
-                        cb.like(cb.lower(root.get("address")), searchPattern)
+                        cb.like(cb.lower(root.get("address")), searchPattern),
+                        cb.like(cb.lower(root.get("description")), searchPattern)
                 ));
             }
 
             if (category != null && !category.isBlank() && !category.equalsIgnoreCase("ALL")) {
-                predicates.add(cb.equal(cb.upper(root.get("category")), category.trim().toUpperCase()));
+                if (category.contains(",")) {
+                    List<Predicate> catPreds = new ArrayList<>();
+                    for (String c : category.split(",")) {
+                        String clean = c.trim();
+                        if (!clean.isEmpty()) {
+                            catPreds.add(cb.equal(cb.upper(root.get("category")), clean.toUpperCase()));
+                        }
+                    }
+                    if (!catPreds.isEmpty()) {
+                        predicates.add(cb.or(catPreds.toArray(new Predicate[0])));
+                    }
+                } else {
+                    predicates.add(cb.equal(cb.upper(root.get("category")), category.trim().toUpperCase()));
+                }
             }
 
             if (city != null && !city.isBlank()) {
@@ -126,10 +220,7 @@ public class PlaceService {
     @Transactional(readOnly = true)
     public Page<PlaceDto> getPlacesInViewport(double south, double west, double north, double east,
                                                String category, Pageable pageable) {
-        boolean isDevOrTest = environment != null &&
-                (environment.matchesProfiles("dev") || environment.matchesProfiles("test"));
-
-        if (isDevOrTest) {
+        if (getDatabaseType() == DatabaseType.H2) {
             return findInViewportInMemoryFallback(south, west, north, east, category, pageable);
         }
 
@@ -147,11 +238,25 @@ public class PlaceService {
         List<Place> allActive = placeRepository.findAllByIsActiveTrue();
         List<Place> filtered = allActive.stream()
                 .filter(p -> {
+                    if (!isDemoEnabled() && "PLATFORM_SEED".equalsIgnoreCase(p.getSourceName()) && "Metro City".equalsIgnoreCase(p.getCity())) {
+                        return false;
+                    }
                     double lat = p.getLatitude();
                     double lng = p.getLongitude();
                     if (lat < south || lat > north || lng < west || lng > east) return false;
                     if (category != null && !category.isBlank() && !category.equalsIgnoreCase("ALL")) {
-                        return category.trim().equalsIgnoreCase(p.getCategory());
+                        if (category.contains(",")) {
+                            boolean matchesAny = false;
+                            for (String c : category.split(",")) {
+                                if (c.trim().equalsIgnoreCase(p.getCategory())) {
+                                    matchesAny = true;
+                                    break;
+                                }
+                            }
+                            if (!matchesAny) return false;
+                        } else if (!category.trim().equalsIgnoreCase(p.getCategory())) {
+                            return false;
+                        }
                     }
                     return true;
                 })
@@ -188,9 +293,9 @@ public class PlaceService {
             throw new BadRequestException("Search radius must be between 10 and 50,000 meters");
         }
 
-        boolean isDevOrTest = environment != null && (environment.matchesProfiles("dev") || environment.matchesProfiles("test"));
+        DatabaseType dbType = getDatabaseType();
         Page<Place> places;
-        if (isDevOrTest) {
+        if (dbType == DatabaseType.H2) {
             places = findNearbyInMemoryFallback(latitude, longitude, radiusMeters, category, pageable);
         } else {
             if (category != null && !category.isBlank() && !category.equalsIgnoreCase("ALL")) {
@@ -213,11 +318,25 @@ public class PlaceService {
         List<Place> allActive = placeRepository.findAllByIsActiveTrue();
         List<Place> filtered = allActive.stream()
                 .filter(p -> {
+                    if (!isDemoEnabled() && "PLATFORM_SEED".equalsIgnoreCase(p.getSourceName()) && "Metro City".equalsIgnoreCase(p.getCity())) {
+                        return false;
+                    }
                     if (calculateHaversineDistance(lat, lng, p.getLatitude(), p.getLongitude()) > radiusMeters) {
                         return false;
                     }
                     if (category != null && !category.isBlank() && !category.equalsIgnoreCase("ALL")) {
-                        return category.trim().equalsIgnoreCase(p.getCategory());
+                        if (category.contains(",")) {
+                            boolean matchesAny = false;
+                            for (String c : category.split(",")) {
+                                if (c.trim().equalsIgnoreCase(p.getCategory())) {
+                                    matchesAny = true;
+                                    break;
+                                }
+                            }
+                            if (!matchesAny) return false;
+                        } else if (!category.trim().equalsIgnoreCase(p.getCategory())) {
+                            return false;
+                        }
                     }
                     return true;
                 })
@@ -328,8 +447,13 @@ public class PlaceService {
         double lat = place.getLatitude();
         double lng = place.getLongitude();
 
-        List<AccessibilityFeatureDto> featureDtos = place.getFeatures() != null
-                ? place.getFeatures().stream()
+        List<AccessibilityFeature> rawFeatures = (place.getFeatures() != null && !place.getFeatures().isEmpty())
+                ? place.getFeatures()
+                : (featureRepository != null && place.getId() != null
+                        ? featureRepository.findAllByPlaceId(place.getId())
+                        : List.of());
+
+        List<AccessibilityFeatureDto> featureDtos = rawFeatures.stream()
                 .map(f -> new AccessibilityFeatureDto(
                         f.getId(),
                         f.getFeatureType(),
@@ -337,8 +461,7 @@ public class PlaceService {
                         f.getNotes(),
                         f.getLastVerifiedAt()
                 ))
-                .toList()
-                : List.of();
+                .toList();
 
         return new PlaceDto(
                 place.getId(),

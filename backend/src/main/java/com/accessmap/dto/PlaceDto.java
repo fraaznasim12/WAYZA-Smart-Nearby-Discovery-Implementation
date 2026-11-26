@@ -31,4 +31,11 @@ public record PlaceDto(
     List<AccessibilityFeatureDto> features,
     OffsetDateTime createdAt,
     OffsetDateTime updatedAt
-) {}
+) {
+    /**
+     * Unmistakable flag indicating whether this record is a synthetic demonstration venue.
+     */
+    public boolean isDemo() {
+        return "PLATFORM_SEED".equalsIgnoreCase(sourceName) || "Metro City".equalsIgnoreCase(city);
+    }
+}

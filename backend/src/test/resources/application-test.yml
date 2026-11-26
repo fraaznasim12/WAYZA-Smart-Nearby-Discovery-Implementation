@@ -27,4 +27,7 @@ accessmap:
     local-dir: ./target/test-storage
   verification:
     staleness-threshold-days: 180
+  osm:
+    enabled: false
+
 

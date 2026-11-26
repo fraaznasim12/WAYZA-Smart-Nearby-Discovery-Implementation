@@ -6,7 +6,7 @@ import java.util.List;
  * Abstraction over external geospatial data providers.
  *
  * <p>Implementations fetch place data from external sources (OpenStreetMap Overpass,
- * Google Places, etc.) and normalize results into {@link OsmPlace} records.
+ * authoritative registries, etc.) and normalize results into {@link OsmPlace} records.
  *
  * <p>All implementations <strong>must</strong>:
  * <ul>
@@ -32,15 +32,38 @@ public interface PlaceDataProvider {
             List<String> categories);
 
     /**
+     * Searches for places around a central coordinate within a search radius.
+     */
+    default List<OsmPlace> searchByPointAndRadius(
+            double lat, double lng, double radiusMeters, List<String> categories) {
+        // Approximate degrees for bounding box conversion (1 deg lat ~ 111km, 1 deg lng ~ 111km * cos(lat))
+        double latDelta = radiusMeters / 111_000.0;
+        double cosLat = Math.cos(Math.toRadians(lat));
+        double lngDelta = radiusMeters / (111_000.0 * (cosLat > 0.01 ? cosLat : 1.0));
+
+        double south = lat - latDelta;
+        double north = lat + latDelta;
+        double west = lng - lngDelta;
+        double east = lng + lngDelta;
+
+        return searchByBoundingBox(south, west, north, east, categories);
+    }
+
+    /**
+     * Searches for places within a named city or administrative region.
+     */
+    default List<OsmPlace> searchByCity(String cityName, double centerLat, double centerLng, List<String> categories) {
+        // Default radius 12 km around city center
+        return searchByPointAndRadius(centerLat, centerLng, 12_000.0, categories);
+    }
+
+    /**
      * Returns {@code true} when the provider is currently reachable and healthy.
-     *
-     * <p>Implementations should perform a lightweight availability check and cache
-     * the result for a short period to avoid hammering the upstream on every call.
      */
     boolean isAvailable();
 
     /**
-     * Returns a human-readable name for this provider (used in logging and admin responses).
+     * Returns a human-readable name for this provider.
      */
     String getProviderName();
 }

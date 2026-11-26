@@ -4,10 +4,13 @@ import com.accessmap.dto.ApiResponse;
 import com.accessmap.dto.PlaceCreateRequest;
 import com.accessmap.dto.PlaceDto;
 import com.accessmap.entity.User;
+import com.accessmap.service.PlaceDiscoveryService;
 import com.accessmap.service.PlaceService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.web.PageableDefault;
 import org.springframework.http.HttpStatus;
@@ -16,6 +19,7 @@ import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
 
+import java.util.List;
 import java.util.UUID;
 
 /**
@@ -24,9 +28,94 @@ import java.util.UUID;
 @RestController
 @RequestMapping("/api/v1/places")
 @RequiredArgsConstructor
+@Slf4j
 public class PlaceController {
 
+    private static final double LAT_MIN = -90.0;
+    private static final double LAT_MAX = 90.0;
+    private static final double LNG_MIN = -180.0;
+    private static final double LNG_MAX = 180.0;
+    private static final double RADIUS_MIN = 50.0;
+    private static final double RADIUS_MAX = 50_000.0;
+
     private final PlaceService placeService;
+    private final PlaceDiscoveryService placeDiscoveryService;
+
+    /**
+     * Live Dynamic Place Discovery: Discovers real-world venues across OpenStreetMap
+     * and authoritative directories using coordinates or textual query.
+     *
+     * <p>Returns the structured {@link PlaceDiscoveryService.DiscoveryResult} along with
+     * the {@code X-AccessMap-Discovery-Status} response header (LIVE_RESULTS, LOCAL_FALLBACK,
+     * NO_RESULTS, or PROVIDER_UNAVAILABLE).
+     *
+     * @param q         Free-text query (e.g. "hospitals", "accessible restaurants")
+     * @param city      City or locality name when coordinates are unavailable
+     * @param category  AccessMap category code (e.g. HOSPITAL, CLINIC, RESTAURANT)
+     * @param lat       WGS84 latitude (-90 to 90)
+     * @param lng       WGS84 longitude (-180 to 180)
+     * @param radius    Search radius in meters (50 to 50,000); defaults to 15,000m
+     * @param forceLive Force live upstream retrieval even when local records exist
+     * @param limit     Maximum number of venues to return (1–50; defaults to 25)
+     */
+    @GetMapping({"/discover", "/discover/detailed"})
+    public ResponseEntity<ApiResponse<PlaceDiscoveryService.DiscoveryResult>> discoverPlaces(
+            @RequestParam(required = false) String q,
+            @RequestParam(required = false) String city,
+            @RequestParam(required = false) String category,
+            @RequestParam(required = false) Double lat,
+            @RequestParam(required = false) Double lng,
+            @RequestParam(required = false) Double radius,
+            @RequestParam(required = false, defaultValue = "false") boolean forceLive,
+            @RequestParam(required = false, defaultValue = "25") int limit
+    ) {
+        // Validate coordinates: both must be supplied if either is present
+        if (lat != null || lng != null) {
+            if (lat == null || lng == null) {
+                return ResponseEntity.badRequest()
+                        .body(ApiResponse.error("BAD_REQUEST",
+                                "Both latitude and longitude must be provided together."));
+            }
+            if (Double.isNaN(lat) || Double.isInfinite(lat) || lat < LAT_MIN || lat > LAT_MAX) {
+                return ResponseEntity.badRequest()
+                        .body(ApiResponse.error("BAD_REQUEST",
+                                "Latitude must be between -90 and 90. Provided: " + lat));
+            }
+            if (Double.isNaN(lng) || Double.isInfinite(lng) || lng < LNG_MIN || lng > LNG_MAX) {
+                return ResponseEntity.badRequest()
+                        .body(ApiResponse.error("BAD_REQUEST",
+                                "Longitude must be between -180 and 180. Provided: " + lng));
+            }
+        }
+
+        // Validate radius when supplied
+        if (radius != null) {
+            if (Double.isNaN(radius) || Double.isInfinite(radius) || radius < RADIUS_MIN || radius > RADIUS_MAX) {
+                return ResponseEntity.badRequest()
+                        .body(ApiResponse.error("BAD_REQUEST",
+                                "Radius must be between " + (int) RADIUS_MIN + " and " + (int) RADIUS_MAX
+                                        + " meters. Provided: " + radius));
+            }
+        }
+
+        PlaceDiscoveryService.DiscoveryResult result =
+                placeDiscoveryService.discoverPlacesDetailed(q, city, category, lat, lng, radius, forceLive, limit);
+
+        log.info("Place discovery: status={}, liveCount={}, fallbackCount={}, total={}",
+                result.status(), result.liveCount(), result.fallbackCount(), result.places().size());
+
+        return ResponseEntity.ok()
+                .header("X-AccessMap-Discovery-Status", result.status().name())
+                .body(ApiResponse.ok(result));
+    }
+
+    /**
+     * Returns the standardized registry of supported place categories.
+     */
+    @GetMapping("/categories")
+    public ResponseEntity<ApiResponse<List<PlaceDiscoveryService.CategoryMeta>>> getCategories() {
+        return ResponseEntity.ok(ApiResponse.ok(placeDiscoveryService.getSupportedCategories()));
+    }
 
     /**
      * Lists active venues with optional search query (name/address), category, city, state, and pagination.
@@ -43,6 +132,19 @@ public class PlaceController {
     ) {
         String searchQuery = (q != null && !q.isBlank()) ? q : name;
         Page<PlaceDto> places = placeService.getPlaces(searchQuery, category, city, state, features, pageable);
+
+        // Dynamic Discovery Fallback: If local database yields 0 results and location or query is specified,
+        // trigger discovery to find and ingest real-world venues beyond initially seeded records.
+        if (places.isEmpty() && (city != null || searchQuery != null)) {
+            List<PlaceDto> discovered = placeDiscoveryService.discoverPlaces(searchQuery, city, category, false, pageable.getPageSize());
+            if (!discovered.isEmpty()) {
+                places = placeService.getPlaces(searchQuery, category, city, state, features, pageable);
+                if (places.isEmpty()) {
+                    places = new PageImpl<>(discovered, pageable, discovered.size());
+                }
+            }
+        }
+
         return ResponseEntity.ok(ApiResponse.ok(places));
     }
 
@@ -66,6 +168,15 @@ public class PlaceController {
             @PageableDefault(size = 50) Pageable pageable
     ) {
         Page<PlaceDto> places = placeService.getPlacesInViewport(south, west, north, east, category, pageable);
+        if (places.isEmpty()) {
+            List<PlaceDto> discovered = placeDiscoveryService.discoverPlacesInViewport(south, west, north, east, category, pageable.getPageSize());
+            if (!discovered.isEmpty()) {
+                places = placeService.getPlacesInViewport(south, west, north, east, category, pageable);
+                if (places.isEmpty()) {
+                    places = new PageImpl<>(discovered, pageable, discovered.size());
+                }
+            }
+        }
         return ResponseEntity.ok(ApiResponse.ok(places));
     }
 
