@@ -9,6 +9,12 @@ storage/
 backend/storage/
 *.tsbuildinfo
 
+# Local Database Files
+data/
+backend/data/
+*.mv.db
+*.trace.db
+
 # Frontend (Node / Vite / React)
 frontend/node_modules/
 frontend/dist/
