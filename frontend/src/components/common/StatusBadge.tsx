@@ -23,10 +23,10 @@ export const StatusBadge: React.FC<StatusBadgeProps> = ({ status, label, classNa
       ariaLabel: `Status: Not Available - ${label || 'Feature confirmed inaccessible or absent'}`,
     },
     UNKNOWN: {
-      text: label || 'Unknown',
+      text: label || 'Not Audited',
       bg: 'bg-slate-100 text-slate-700 border-slate-300 ring-slate-600/20',
       icon: <HelpCircle className="w-4 h-4 text-slate-500 shrink-0" aria-hidden="true" />,
-      ariaLabel: `Status: Unknown - ${label || 'No audit reports recorded yet'}`,
+      ariaLabel: `Status: Not Audited - ${label || 'No physical accessibility audit recorded yet'}`,
     },
     NOT_VERIFIED: {
       text: label || 'Needs Verification',

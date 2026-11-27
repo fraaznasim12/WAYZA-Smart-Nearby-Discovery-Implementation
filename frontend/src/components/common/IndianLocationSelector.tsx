@@ -5,6 +5,7 @@ import { locationService, LocationSuggestion } from '../../services/locationServ
 interface IndianLocationSelectorProps {
   value: string;
   onChange: (value: string) => void;
+  onSelectLocation?: (suggestion: LocationSuggestion) => void;
   placeholder?: string;
   className?: string;
   id?: string;
@@ -21,6 +22,7 @@ interface IndianLocationSelectorProps {
 export const IndianLocationSelector: React.FC<IndianLocationSelectorProps> = ({
   value,
   onChange,
+  onSelectLocation,
   placeholder = 'City or State…',
   className = '',
   id,
@@ -85,6 +87,7 @@ export const IndianLocationSelector: React.FC<IndianLocationSelectorProps> = ({
     const selectedValue = suggestion.city || suggestion.district || suggestion.state;
     setInputValue(selectedValue);
     onChange(selectedValue);
+    onSelectLocation?.(suggestion);
     setSuggestions([]);
     setIsOpen(false);
     setActiveIndex(-1);

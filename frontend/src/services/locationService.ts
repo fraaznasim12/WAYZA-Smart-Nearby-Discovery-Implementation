@@ -2,12 +2,16 @@ import { apiClient } from './api';
 import { ApiResponse } from '../types/auth';
 
 export interface LocationSuggestion {
-  displayName: string;
+  displayName?: string;
+  label?: string;
+  name?: string;
   city?: string;
   district?: string;
   state: string;
-  stateCode: string;
+  stateCode?: string;
   type: 'STATE' | 'DISTRICT' | 'CITY';
+  latitude?: number | null;
+  longitude?: number | null;
 }
 
 export interface StateInfo {
@@ -48,8 +52,19 @@ export const locationService = {
 
     if (!response.data.success || !response.data.data) return [];
 
-    suggestCache[trimmed] = response.data.data;
-    return response.data.data;
+    const mapped: LocationSuggestion[] = response.data.data.map((item) => ({
+      ...item,
+      displayName: item.label || item.displayName || item.name || `${item.district || ''}, ${item.state}`,
+      city: item.type === 'CITY' ? (item.name || item.city) : item.city,
+      district: item.district,
+      state: item.state,
+      type: item.type || 'CITY',
+      latitude: item.latitude,
+      longitude: item.longitude,
+    }));
+
+    suggestCache[trimmed] = mapped;
+    return mapped;
   },
 
   /**

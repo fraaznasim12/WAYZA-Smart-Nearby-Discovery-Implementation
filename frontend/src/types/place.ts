@@ -1,34 +1,51 @@
-import { FeatureStatus, FeatureType } from './accessibility';
+import type { FeatureStatus, FeatureType } from './accessibility';
 
 export type PlaceCategory =
+  // Primary Healthcare
   | 'HOSPITAL'
   | 'CLINIC'
   | 'DOCTORS'
+  | 'PHARMACY'
   | 'MEDICAL_CENTRE'
   | 'DIAGNOSTIC_CENTRE'
+  // Primary Education
   | 'COLLEGE'
   | 'UNIVERSITY'
   | 'SCHOOL'
   | 'LIBRARY'
-  | 'EDUCATIONAL_INSTITUTION'
+  // Primary Transit
   | 'RAILWAY_STATION'
   | 'METRO_STATION'
   | 'BUS_STATION'
   | 'AIRPORT'
-  | 'PUBLIC_TRANSPORT_TERMINAL'
-  | 'TRANSIT_STATION'
+  // Primary Food & Hospitality
   | 'RESTAURANT'
   | 'CAFE'
   | 'HOTEL'
+  // Primary Shopping
   | 'SHOPPING_MALL'
   | 'SUPERMARKET'
   | 'MARKET'
-  | 'PUBLIC_OFFICE'
+  // Primary Civic & Public Amenities
+  | 'PUBLIC_TOILET'
   | 'PARK'
+  | 'PUBLIC_OFFICE'
   | 'COMMUNITY_CENTRE'
-  | 'PUBLIC_BUILDING'
+  | 'PARKING'
+  // Primary Culture & Tourism
+  | 'MUSEUM'
+  | 'ATTRACTION'
+  // Primary Banking
+  | 'BANK'
+  | 'ATM'
+  // Historical / Deprecated (Tolerated for backwards compatibility with legacy database records)
+  | 'TRANSIT_STATION'
   | 'RETAIL'
   | 'THEATER'
+  // Auxiliary / Fallback
+  | 'PUBLIC_BUILDING'
+  | 'EDUCATIONAL_INSTITUTION'
+  | 'PUBLIC_TRANSPORT_TERMINAL'
   | 'OTHER';
 
 export interface PlaceFeature {
@@ -127,4 +144,69 @@ export interface PlaceCreatePayload {
   phone?: string;
   website?: string;
 }
+
+/**
+ * Structured discovery statuses returned by OpenStreetMap provider / fallback pipeline.
+ */
+export const DiscoveryStatus = {
+  LIVE_RESULTS: 'LIVE_RESULTS',
+  LOCAL_FALLBACK: 'LOCAL_FALLBACK',
+  NO_RESULTS: 'NO_RESULTS',
+  PROVIDER_UNAVAILABLE: 'PROVIDER_UNAVAILABLE',
+} as const;
+
+export type DiscoveryStatus = (typeof DiscoveryStatus)[keyof typeof DiscoveryStatus];
+
+/**
+ * Structured discovery response envelope matching backend PlaceDiscoveryService.DiscoveryResult.
+ */
+export interface PlaceDiscoveryResult {
+  places: Place[];
+  status: DiscoveryStatus | string;
+  statusMessage?: string | null;
+  liveCount: number;
+  fallbackCount: number;
+  providerAvailable: boolean;
+}
+
+/**
+ * Display mode indicating whether places were retrieved via standard Spring pagination
+ * or dynamic live discovery.
+ */
+export type PlacesDisplayMode = 'PAGINATED' | 'DISCOVERY';
+
+/**
+ * Clean frontend normalization layer bridging Spring PagedPlacesResponse and flat DiscoveryResult.
+ * Ensures type safety without fabricating server-side pagination metadata.
+ */
+export interface NormalizedPlacesResult {
+  mode: PlacesDisplayMode;
+  items: Place[];
+  allPlaces: Place[];
+  totalItems: number;
+  currentPage: number;
+  totalPages: number;
+  pageSize: number;
+  hasPreviousPage: boolean;
+  hasNextPage: boolean;
+  discoveryMeta?: {
+    status: DiscoveryStatus | string;
+    statusMessage?: string | null;
+    liveCount: number;
+    fallbackCount: number;
+    providerAvailable: boolean;
+  };
+  springPage?: PageMetadata;
+}
+
+/**
+ * Metadata for supported venue categories returned by backend registry.
+ */
+export interface CategoryMeta {
+  code: string;
+  displayName: string;
+  group: string;
+  icon: string;
+}
+
 

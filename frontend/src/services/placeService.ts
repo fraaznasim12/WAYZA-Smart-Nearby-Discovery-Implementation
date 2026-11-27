@@ -1,6 +1,15 @@
 import { apiClient } from './api';
 import { ApiResponse } from '../types/auth';
-import { Place, PagedPlacesResponse, PlaceFilterParams, NearbyFilterParams, ViewportFilterParams, PlaceCreatePayload } from '../types/place';
+import {
+  Place,
+  PagedPlacesResponse,
+  PlaceFilterParams,
+  NearbyFilterParams,
+  ViewportFilterParams,
+  PlaceCreatePayload,
+  PlaceDiscoveryResult,
+  CategoryMeta,
+} from '../types/place';
 
 export const placeService = {
   /**
@@ -96,6 +105,51 @@ export const placeService = {
       throw new Error(response.data.error?.message || 'Failed to suggest new place');
     }
 
+    return response.data.data;
+  },
+
+  /**
+   * Live Dynamic Place Discovery: Discovers real-world venues across OpenStreetMap
+   * and authoritative directories beyond static seed records.
+   */
+  async discoverPlaces(params: {
+    q?: string;
+    city?: string;
+    category?: string;
+    lat?: number;
+    lng?: number;
+    radius?: number;
+    forceLive?: boolean;
+    limit?: number;
+  }): Promise<PlaceDiscoveryResult> {
+    const response = await apiClient.get<ApiResponse<PlaceDiscoveryResult>>('/api/v1/places/discover', {
+      params: {
+        q: params.q || undefined,
+        city: params.city || undefined,
+        category: params.category && params.category !== 'ALL' ? params.category : undefined,
+        lat: params.lat,
+        lng: params.lng,
+        radius: params.radius,
+        forceLive: params.forceLive ?? false,
+        limit: params.limit ?? 25,
+      },
+    });
+
+    if (!response.data.success || !response.data.data) {
+      throw new Error(response.data.error?.message || 'Failed to discover places');
+    }
+
+    return response.data.data;
+  },
+
+  /**
+   * Retrieves supported category taxonomy from the backend registry.
+   */
+  async getCategories(): Promise<CategoryMeta[]> {
+    const response = await apiClient.get<ApiResponse<CategoryMeta[]>>('/api/v1/places/categories');
+    if (!response.data.success || !response.data.data) {
+      throw new Error(response.data.error?.message || 'Failed to retrieve categories');
+    }
     return response.data.data;
   },
 };
