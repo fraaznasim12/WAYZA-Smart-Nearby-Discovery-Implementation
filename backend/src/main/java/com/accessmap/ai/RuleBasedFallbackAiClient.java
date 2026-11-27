@@ -44,6 +44,44 @@ public class RuleBasedFallbackAiClient implements AiClient {
             return generateMockSearchJson(latestUserQuery);
         }
 
+        // Multilingual conversational fallbacks based on systemPrompt language instruction or detected script
+        if (systemPrompt != null && systemPrompt.contains("Respond in Hindi")) {
+            return "नमस्ते! मैं आपका AccessMap सुलभता सहायक हूँ। मैं AccessMap के Four-State Verification मॉडल और सत्यापित भौतिक सुलभता रिकॉर्ड के बारे में जानकारी देने में मदद कर सकता हूँ।";
+        }
+        if (systemPrompt != null && systemPrompt.contains("Respond in Bengali")) {
+            return "নমস্কার! আমি আপনার AccessMap অ্যাক্সেসিবিলিটি সহকারী। যাচাইকৃত স্থান এবং Four-State মডেল সম্পর্কে তথ্য জানতে আমাকে জিজ্ঞাসা করুন।";
+        }
+        if (systemPrompt != null && systemPrompt.contains("Respond in Odia")) {
+            return "ନମସ୍କାର! ମୁଁ ଆପଣଙ୍କର AccessMap ସହାୟକ। ଯାଞ୍ଚ ହୋଇଥିବା ପ୍ରବେଶିକା ଏବଂ Four-State ମଡେଲ୍ ବିଷୟରେ ଜାଣିବା ପାଇଁ ମୋତେ ପଚାରନ୍ତୁ।";
+        }
+        if (systemPrompt != null && systemPrompt.contains("Respond in Tamil")) {
+            return "வணக்கம்! நான் உங்கள் AccessMap அணுகல்தன்மை உதவியாளர். சரிபார்க்கப்பட்ட இடங்கள் மற்றும் Four-State அணுகல் மாதிரி பற்றி அறிய என்னை அணுகவும்.";
+        }
+        if (systemPrompt != null && systemPrompt.contains("Respond in Telugu")) {
+            return "నమస్కారం! నేను మీ AccessMap ప్రాప్యత సహాయకుడిని. ధృవీకరించబడిన ప్రదేశాలు మరియు Four-State మోడల్ గురించి తెలుసుకోవడానికి నన్ను అడగండి.";
+        }
+        if (systemPrompt != null && systemPrompt.contains("Respond in Marathi")) {
+            return "नमस्कार! मी आपला AccessMap सुलभता सहाय्यक आहे. पडताळणी केलेल्या ठिकाणांबद्दल आणि Four-State मॉडेलबद्दल माहितीसाठी मला विचारा.";
+        }
+        if (systemPrompt != null && systemPrompt.contains("Respond in Gujarati")) {
+            return "નમસ્તે! હું તમારો AccessMap સુલભતા સહાયક છું. ચકાસાયેલ સ્થળો અને Four-State મોડેલ વિશે જાણવા માટે મને પૂછો.";
+        }
+        if (systemPrompt != null && systemPrompt.contains("Respond in Punjabi")) {
+            return "ਸਤਿ ਸ੍ਰੀ ਅਕਾਲ! ਮੈਂ ਤੁਹਾਡਾ AccessMap ਪਹੁੰਚਯੋਗਤਾ ਸਹਾਇਕ ਹਾਂ। ਪ੍ਰਮਾਣਿਤ ਸਥਾਨਾਂ ਅਤੇ Four-State ਮਾਡਲ ਬਾਰੇ ਜਾਣਕਾਰੀ ਲਈ ਮੈਨੂੰ ਪੁੱਛੋ।";
+        }
+        if (systemPrompt != null && systemPrompt.contains("Respond in Kannada")) {
+            return "ನಮಸ್ಕಾರ! ನಾನು ನಿಮ್ಮ AccessMap ಪ್ರವೇಶಸಾಧ್ಯತೆಯ ಸಹಾಯಕ. ಪರಿಶೀಲಿಸಿದ ಸ್ಥಳಗಳು ಮತ್ತು Four-State ಮಾದರಿಯ ಬಗ್ಗೆ ತಿಳಿಯಲು ನನ್ನನ್ನು ಕೇಳಿ.";
+        }
+        if (systemPrompt != null && systemPrompt.contains("Respond in Malayalam")) {
+            return "നമസ്കാരം! ഞാൻ നിങ്ങളുടെ AccessMap പ്രവേശനക്ഷമതാ സഹായിയാണ്. പരിശോധിച്ചുറപ്പിച്ച സ്ഥലങ്ങളെയും Four-State മോഡലിനെയും കുറിച്ച് അറിയാൻ എന്നോട് ചോദിക്കുക.";
+        }
+        if (systemPrompt != null && systemPrompt.contains("Respond in Urdu")) {
+            return "ہیلو! میں آپ کا AccessMap رسائی اسسٹنٹ ہوں۔ تصدیق شدہ مقامات اور فور اسٹیٹ ماڈل کے بارے میں معلومات کے لیے مجھ سے پوچھیں۔";
+        }
+        if (systemPrompt != null && systemPrompt.contains("Respond in Hinglish")) {
+            return "Hello! Main aapka AccessMap accessibility assistant hoon. Verified physical accessibility records aur Four-State Model ke baare me poochne ke liye batayein.";
+        }
+
         // Conversational responses
         if (latestUserQuery.contains("wheelchair") || latestUserQuery.contains("accessible") || latestUserQuery.contains("ramp")) {
             return "Based on AccessMap records, physical accessibility relies on verified features like step-free entrances, entrance ramps, and wide doors. What specific venue or city would you like to explore?";
@@ -61,15 +99,20 @@ public class RuleBasedFallbackAiClient implements AiClient {
         String city = "null";
         String requiredFeature = "[]";
 
-        if (query.contains("hospital") || query.contains("clinic")) {
+        if (query.contains("hospital") || query.contains("clinic") || query.contains("अस्पताल") ||
+                query.contains("aspataal") || query.contains("হাসপাতাল") || query.contains("மருத்துவமனை") ||
+                query.contains("ఆసుపత్రి") || query.contains("रुग्णालय") || query.contains("ਹਸਪਤਾਲ")) {
             category = "\"HOSPITAL\"";
-        } else if (query.contains("college") || query.contains("university") || query.contains("school")) {
+        } else if (query.contains("college") || query.contains("university") || query.contains("school") ||
+                query.contains("कॉलेज") || query.contains("विश्वविद्यालय") || query.contains("স্কুল") || query.contains("பள்ளி")) {
             category = "\"COLLEGE\"";
-        } else if (query.contains("restaurant") || query.contains("cafe") || query.contains("food")) {
+        } else if (query.contains("restaurant") || query.contains("cafe") || query.contains("food") ||
+                query.contains("कैफे") || query.contains("রেস্তোরাঁ") || query.contains("உணவகம்")) {
             category = "\"RESTAURANT\"";
-        } else if (query.contains("station") || query.contains("terminal") || query.contains("transit")) {
+        } else if (query.contains("station") || query.contains("terminal") || query.contains("transit") ||
+                query.contains("स्टेशन") || query.contains("মেট্রো")) {
             category = "\"TRANSIT_STATION\"";
-        } else if (query.contains("park") || query.contains("garden")) {
+        } else if (query.contains("park") || query.contains("garden") || query.contains("पार्क") || query.contains("বাগান")) {
             category = "\"PARK\"";
         }
 
