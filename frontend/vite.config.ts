@@ -24,11 +24,22 @@ export default defineConfig({
     chunkSizeWarningLimit: 1500,
     rollupOptions: {
       output: {
-        manualChunks: {
-          // Split Three.js / R3F into its own chunk to enable browser caching
-          three: ['three', '@react-three/fiber', '@react-three/drei'],
-          // Isolate React core vendor bundle
-          react: ['react', 'react-dom', 'react-router-dom'],
+        manualChunks(id) {
+          if (id.includes('node_modules/three') || id.includes('node_modules/@react-three')) {
+            return 'three';
+          }
+          if (id.includes('node_modules/maplibre-gl')) {
+            return 'maplibre';
+          }
+          if (
+            id.includes('node_modules/react') ||
+            id.includes('node_modules/react-dom') ||
+            id.includes('node_modules/react-router') ||
+            id.includes('node_modules/scheduler') ||
+            id.includes('vite/preload-helper')
+          ) {
+            return 'react';
+          }
         },
       },
     },

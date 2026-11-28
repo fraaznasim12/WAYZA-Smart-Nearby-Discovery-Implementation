@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, Suspense, lazy } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { 
   Search, 
@@ -20,10 +20,74 @@ import {
   ExternalLink,
 } from 'lucide-react';
 import { PageLayout } from '../components/layout/PageLayout';
-import { CityHeroScene } from '../components/3d/CityHeroScene';
 import { StatusBadge } from '../components/common/StatusBadge';
 import { placeService } from '../services/placeService';
 import { Place } from '../types/place';
+
+// Dynamically import 3D hero scene to avoid eager loading of Three.js / R3F bundles
+const CityHeroScene = lazy(() =>
+  import('../components/3d/CityHeroScene').then(m => ({ default: m.CityHeroScene || m.default }))
+);
+
+/**
+ * Lightweight, accessible placeholder that preserves CityHeroScene's exact layout dimensions.
+ * Meets WCAG 2.2 AA status indicator requirements.
+ */
+const CityHeroPlaceholder: React.FC = () => (
+  <div
+    role="status"
+    aria-live="polite"
+    aria-label="Loading interactive accessible city 3D scene"
+    className="relative w-full h-[400px] sm:h-[460px] lg:h-[500px] rounded-3xl overflow-hidden bg-gradient-to-b from-slate-100/90 via-teal-50/20 to-slate-100/80 border border-slate-200/90 flex flex-col items-center justify-center p-6 text-center"
+  >
+    <div className="w-10 h-10 border-4 border-teal-600/20 border-t-teal-600 rounded-full animate-spin mb-4" />
+    <p className="text-sm font-semibold text-slate-700">Loading 3D City Visualization...</p>
+    <p className="text-xs text-slate-500 mt-1">Interactive accessible navigation model</p>
+    <span className="sr-only">Interactive 3D model is loading</span>
+  </div>
+);
+
+/**
+ * Resilient Error Boundary to ensure HomePage remains fully functional if 3D scene fails to load.
+ */
+interface HeroErrorBoundaryProps {
+  children: React.ReactNode;
+}
+interface HeroErrorBoundaryState {
+  hasError: boolean;
+}
+class HeroErrorBoundary extends React.Component<HeroErrorBoundaryProps, HeroErrorBoundaryState> {
+  constructor(props: HeroErrorBoundaryProps) {
+    super(props);
+    this.state = { hasError: false };
+  }
+  static getDerivedStateFromError(): HeroErrorBoundaryState {
+    return { hasError: true };
+  }
+  componentDidCatch(error: Error) {
+    console.warn('Failed to load CityHeroScene dynamically:', error);
+  }
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div
+          role="figure"
+          aria-label="Accessible city layout visualization preview"
+          className="relative w-full h-[400px] sm:h-[460px] lg:h-[500px] rounded-3xl overflow-hidden bg-gradient-to-b from-slate-100/90 via-teal-50/20 to-slate-100/80 border border-slate-200/90 flex flex-col items-center justify-center p-6 text-center"
+        >
+          <div className="p-3 bg-teal-100/60 rounded-2xl mb-3 text-teal-800">
+            <Compass className="w-8 h-8" />
+          </div>
+          <p className="text-sm font-bold text-slate-800">Interactive Spatial City Model</p>
+          <p className="text-xs text-slate-600 mt-1 max-w-xs">
+            Visualizing accessible routes, ramps, and physical navigation data.
+          </p>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 export const HomePage: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
@@ -196,7 +260,11 @@ export const HomePage: React.FC = () => {
             {/* Right Column: 3D Miniature Accessible City Scene */}
             <div className="lg:col-span-5 flex justify-center">
               <div className="w-full max-w-lg p-2 bg-white rounded-3xl border border-[#D9E2EC] shadow-xl shadow-slate-900/5">
-                <CityHeroScene />
+                <HeroErrorBoundary>
+                  <Suspense fallback={<CityHeroPlaceholder />}>
+                    <CityHeroScene />
+                  </Suspense>
+                </HeroErrorBoundary>
               </div>
             </div>
 
