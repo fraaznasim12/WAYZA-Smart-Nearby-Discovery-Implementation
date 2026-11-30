@@ -64,6 +64,10 @@ public class PlaceDiscoveryService {
             boolean providerAvailable
     ) {}
 
+    private static final int SUFFICIENT_LOCAL_RESULTS_MIN = 5;
+    private static final int BROAD_DISCOVERY_LOCAL_RESULTS_MIN = 10;
+    private static final int LOCAL_FRESHNESS_DAYS = 30;
+
     private final PlaceDataProvider placeDataProvider;
     private final IndianLocationService indianLocationService;
     private final PlaceRepository placeRepository;
@@ -123,12 +127,14 @@ public class PlaceDiscoveryService {
         Double centerLat = null;
         Double centerLng = null;
         String stateName = null;
+        boolean explicitCoordinatesProvided = false;
 
         // 1. Validate explicit user-selected coordinates (if provided)
         if (lat != null && lng != null) {
             if (isValidCoordinate(lat, lng)) {
                 centerLat = lat;
                 centerLng = lng;
+                explicitCoordinatesProvided = true;
             } else {
                 log.warn("Invalid coordinates provided: lat={}, lng={}. Falling back to administrative directory.", lat, lng);
             }
@@ -169,8 +175,11 @@ public class PlaceDiscoveryService {
                 : List.of();
 
         // 4. Retrieve local database records matching this specific category and location
+        // Prefer spatial radius matching when explicit coordinates were provided so geographic coverage is exact.
         List<PlaceDto> localMatching = List.of();
-        if (resolvedCity != null && !resolvedCity.isBlank()) {
+        if (explicitCoordinatesProvided) {
+            localMatching = placeService.getNearbyPlaces(centerLat, centerLng, searchRadius, resolvedCategory, PageRequest.of(0, maxResults)).getContent();
+        } else if (resolvedCity != null && !resolvedCity.isBlank()) {
             localMatching = placeService.getPlaces(null, resolvedCategory, resolvedCity, PageRequest.of(0, maxResults)).getContent();
         } else if (centerLat != null && centerLng != null) {
             localMatching = placeService.getNearbyPlaces(centerLat, centerLng, searchRadius, resolvedCategory, PageRequest.of(0, maxResults)).getContent();
@@ -193,6 +202,16 @@ public class PlaceDiscoveryService {
             log.warn("PlaceDataProvider unavailable and no local matching records found.");
             return new DiscoveryResult(List.of(), DiscoveryStatus.PROVIDER_UNAVAILABLE,
                     "External data provider unavailable and no local matching records found.", 0, 0, false);
+        }
+
+        // 5b. Local-first short-circuit when forceLive=false and local database already has sufficient, fresh,
+        // category-matched, non-demo coverage for the requested location.
+        if (!forceLive && hasSufficientFreshLocalResults(localMatching, resolvedCategory, maxResults)) {
+            log.info("Serving {} fresh local records for category='{}' without redundant upstream query (forceLive=false).",
+                    localMatching.size(), resolvedCategory);
+            return new DiscoveryResult(localMatching, DiscoveryStatus.LOCAL_FALLBACK,
+                    "Serving " + localMatching.size() + " fresh local database records.",
+                    0, localMatching.size(), true);
         }
 
         // 6. Execute External Provider Discovery
@@ -487,5 +506,46 @@ public class PlaceDiscoveryService {
                 new CategoryMeta("MUSEUM", "Museums & Art Galleries", "PUBLIC", "Landmark"),
                 new CategoryMeta("ATTRACTION", "Tourist Attractions & Monuments", "PUBLIC", "Sparkles")
         );
+    }
+
+    /**
+     * Evaluates whether local database results are sufficient, fresh, non-demo, and category-matched
+     * to satisfy a {@code forceLive=false} discovery request without calling the external provider.
+     */
+    boolean hasSufficientFreshLocalResults(List<PlaceDto> localMatching, String resolvedCategory, int maxResults) {
+        if (localMatching == null || localMatching.isEmpty()) {
+            return false;
+        }
+
+        OffsetDateTime freshnessCutoff = OffsetDateTime.now().minusDays(LOCAL_FRESHNESS_DAYS);
+        boolean hasSpecificCategory = resolvedCategory != null && !resolvedCategory.isBlank();
+
+        List<PlaceDto> freshMatching = localMatching.stream()
+                .filter(p -> !p.isDemo())
+                .filter(p -> !hasSpecificCategory || resolvedCategory.equalsIgnoreCase(p.category()))
+                .filter(p -> {
+                    OffsetDateTime ref = p.lastImportedAt() != null
+                            ? p.lastImportedAt()
+                            : (p.updatedAt() != null ? p.updatedAt() : p.createdAt());
+                    return ref != null && !ref.isBefore(freshnessCutoff);
+                })
+                .toList();
+
+        int requiredCount = Math.min(maxResults, SUFFICIENT_LOCAL_RESULTS_MIN);
+        if (freshMatching.size() < requiredCount) {
+            return false;
+        }
+
+        if (!hasSpecificCategory) {
+            long distinctCategories = freshMatching.stream()
+                    .map(PlaceDto::category)
+                    .filter(Objects::nonNull)
+                    .distinct()
+                    .count();
+            int broadMin = Math.min(maxResults, BROAD_DISCOVERY_LOCAL_RESULTS_MIN);
+            return distinctCategories >= 2 || freshMatching.size() >= broadMin;
+        }
+
+        return true;
     }
 }

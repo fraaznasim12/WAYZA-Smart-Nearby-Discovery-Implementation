@@ -1,36 +1,38 @@
-import React, { useEffect, Suspense, lazy } from 'react';
+import React, { useEffect, Suspense } from 'react';
 import { BrowserRouter, Routes, Route, useLocation } from 'react-router-dom';
 import { AuthProvider } from './context/AuthContext';
 import { ProtectedRoute } from './components/common/ProtectedRoute';
+import { RouteErrorBoundary } from './components/common/RouteErrorBoundary';
+import { lazyWithRetry } from './components/common/routeErrorUtils';
 
-// Route-level code-splitting: secondary and feature routes are loaded dynamically
-const HomePage = lazy(() => import('./pages/HomePage'));
-const ExplorePage = lazy(() => import('./pages/ExplorePage'));
-const HowItWorksPage = lazy(() => import('./pages/HowItWorksPage'));
-const AboutPage = lazy(() => import('./pages/AboutPage'));
-const ContactPage = lazy(() => import('./pages/ContactPage'));
-const LoginPage = lazy(() => import('./pages/LoginPage'));
-const RegisterPage = lazy(() => import('./pages/RegisterPage'));
-const DashboardPage = lazy(() => import('./pages/DashboardPage'));
-const MyReportsPage = lazy(() => import('./pages/MyReportsPage').then(m => ({ default: m.MyReportsPage })));
-const NewReportPage = lazy(() => import('./pages/NewReportPage').then(m => ({ default: m.NewReportPage })));
-const MyDisputesPage = lazy(() => import('./pages/MyDisputesPage').then(m => ({ default: m.MyDisputesPage })));
-const AdminLayout = lazy(() => import('./pages/admin/AdminLayout').then(m => ({ default: m.AdminLayout })));
-const AdminOverviewPage = lazy(() => import('./pages/admin/AdminOverviewPage').then(m => ({ default: m.AdminOverviewPage })));
-const AdminUsersPage = lazy(() => import('./pages/admin/AdminUsersPage').then(m => ({ default: m.AdminUsersPage })));
-const AdminPlacesPage = lazy(() => import('./pages/admin/AdminPlacesPage').then(m => ({ default: m.AdminPlacesPage })));
-const AdminReportsPage = lazy(() => import('./pages/admin/AdminReportsPage').then(m => ({ default: m.AdminReportsPage })));
-const AdminVerificationsPage = lazy(() => import('./pages/admin/AdminVerificationsPage').then(m => ({ default: m.AdminVerificationsPage })));
-const AdminDisputesPage = lazy(() => import('./pages/admin/AdminDisputesPage').then(m => ({ default: m.AdminDisputesPage })));
-const AdminBusinessClaimsPage = lazy(() => import('./pages/admin/AdminBusinessClaimsPage').then(m => ({ default: m.AdminBusinessClaimsPage })));
-const AdminDataManagementPage = lazy(() => import('./pages/admin/AdminDataManagementPage').then(m => ({ default: m.AdminDataManagementPage })));
-const AdminAuditLogsPage = lazy(() => import('./pages/admin/AdminAuditLogsPage').then(m => ({ default: m.AdminAuditLogsPage })));
-const AdminSettingsPage = lazy(() => import('./pages/admin/AdminSettingsPage').then(m => ({ default: m.AdminSettingsPage })));
-const BusinessPage = lazy(() => import('./pages/BusinessPage'));
-const NotificationsPage = lazy(() => import('./pages/NotificationsPage'));
-const NotificationSettingsPage = lazy(() => import('./pages/NotificationSettingsPage'));
-const AiAssistantPage = lazy(() => import('./pages/AiAssistantPage'));
-const NotFoundPage = lazy(() => import('./pages/NotFoundPage'));
+// Route-level code-splitting: secondary and feature routes are loaded dynamically with retry support
+const HomePage = lazyWithRetry(() => import('./pages/HomePage'));
+const ExplorePage = lazyWithRetry(() => import('./pages/ExplorePage'));
+const HowItWorksPage = lazyWithRetry(() => import('./pages/HowItWorksPage'));
+const AboutPage = lazyWithRetry(() => import('./pages/AboutPage'));
+const ContactPage = lazyWithRetry(() => import('./pages/ContactPage'));
+const LoginPage = lazyWithRetry(() => import('./pages/LoginPage'));
+const RegisterPage = lazyWithRetry(() => import('./pages/RegisterPage'));
+const DashboardPage = lazyWithRetry(() => import('./pages/DashboardPage'));
+const MyReportsPage = lazyWithRetry(() => import('./pages/MyReportsPage').then(m => ({ default: m.MyReportsPage })));
+const NewReportPage = lazyWithRetry(() => import('./pages/NewReportPage').then(m => ({ default: m.NewReportPage })));
+const MyDisputesPage = lazyWithRetry(() => import('./pages/MyDisputesPage').then(m => ({ default: m.MyDisputesPage })));
+const AdminLayout = lazyWithRetry(() => import('./pages/admin/AdminLayout').then(m => ({ default: m.AdminLayout })));
+const AdminOverviewPage = lazyWithRetry(() => import('./pages/admin/AdminOverviewPage').then(m => ({ default: m.AdminOverviewPage })));
+const AdminUsersPage = lazyWithRetry(() => import('./pages/admin/AdminUsersPage').then(m => ({ default: m.AdminUsersPage })));
+const AdminPlacesPage = lazyWithRetry(() => import('./pages/admin/AdminPlacesPage').then(m => ({ default: m.AdminPlacesPage })));
+const AdminReportsPage = lazyWithRetry(() => import('./pages/admin/AdminReportsPage').then(m => ({ default: m.AdminReportsPage })));
+const AdminVerificationsPage = lazyWithRetry(() => import('./pages/admin/AdminVerificationsPage').then(m => ({ default: m.AdminVerificationsPage })));
+const AdminDisputesPage = lazyWithRetry(() => import('./pages/admin/AdminDisputesPage').then(m => ({ default: m.AdminDisputesPage })));
+const AdminBusinessClaimsPage = lazyWithRetry(() => import('./pages/admin/AdminBusinessClaimsPage').then(m => ({ default: m.AdminBusinessClaimsPage })));
+const AdminDataManagementPage = lazyWithRetry(() => import('./pages/admin/AdminDataManagementPage').then(m => ({ default: m.AdminDataManagementPage })));
+const AdminAuditLogsPage = lazyWithRetry(() => import('./pages/admin/AdminAuditLogsPage').then(m => ({ default: m.AdminAuditLogsPage })));
+const AdminSettingsPage = lazyWithRetry(() => import('./pages/admin/AdminSettingsPage').then(m => ({ default: m.AdminSettingsPage })));
+const BusinessPage = lazyWithRetry(() => import('./pages/BusinessPage'));
+const NotificationsPage = lazyWithRetry(() => import('./pages/NotificationsPage'));
+const NotificationSettingsPage = lazyWithRetry(() => import('./pages/NotificationSettingsPage'));
+const AiAssistantPage = lazyWithRetry(() => import('./pages/AiAssistantPage'));
+const NotFoundPage = lazyWithRetry(() => import('./pages/NotFoundPage'));
 
 /**
  * Accessible page loading fallback for route-level Suspense boundaries.
@@ -62,12 +64,23 @@ function ScrollToTop() {
   return null;
 }
 
+const RoutedContent: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { pathname } = useLocation();
+  return (
+    <RouteErrorBoundary locationKey={pathname}>
+      <Suspense fallback={<PageLoadingFallback />}>
+        {children}
+      </Suspense>
+    </RouteErrorBoundary>
+  );
+};
+
 export const App: React.FC = () => {
   return (
     <BrowserRouter>
       <AuthProvider>
         <ScrollToTop />
-        <Suspense fallback={<PageLoadingFallback />}>
+        <RoutedContent>
           <Routes>
           {/* Public Routes */}
           <Route path="/" element={<HomePage />} />
@@ -176,7 +189,7 @@ export const App: React.FC = () => {
           {/* Catch-all 404 */}
           <Route path="*" element={<NotFoundPage />} />
         </Routes>
-        </Suspense>
+        </RoutedContent>
       </AuthProvider>
     </BrowserRouter>
   );

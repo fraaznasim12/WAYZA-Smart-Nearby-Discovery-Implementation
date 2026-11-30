@@ -54,7 +54,6 @@ import {
   fetchCategoriesWithRetry,
   CategoryOption,
   isValidCoordinate,
-  formatCoordinates,
   isSearchThrottled,
 } from '../services/placesNormalization';
 import { AccessibilityProfileSection } from '../components/accessibility/AccessibilityProfileSection';

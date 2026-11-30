@@ -25,11 +25,13 @@ import org.springframework.boot.test.mock.mockito.MockBean;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -449,5 +451,169 @@ class PlaceDiscoveryServiceTest {
         assertThat(result.status()).isEqualTo(DiscoveryStatus.LIVE_RESULTS);
         // Verified provider was queried using resolved Patna coordinates (25.5941, 85.1376)
         verify(mockPlaceDataProvider).searchByPointAndRadius(eq(25.5941), eq(85.1376), eq(5000.0), anyList());
+    }
+
+    @Test
+    @DisplayName("Stage 1G: forceLive=false serves fresh sufficient local records without calling external provider")
+    void testForceLiveFalseShortCircuitsWhenSufficientFreshLocalResultsExist() {
+        double lat = 23.3441;
+        double lng = 85.3096;
+        for (int i = 1; i <= 5; i++) {
+            Place p = Place.builder()
+                    .name("Ranchi Hospital " + i)
+                    .category("HOSPITAL")
+                    .address("Main Road " + i)
+                    .city("Ranchi")
+                    .state("Jharkhand")
+                    .country("India")
+                    .geom(geometryFactory.createPoint(new Coordinate(lng + (i * 0.0005), lat + (i * 0.0005))))
+                    .sourceName("OPEN_STREET_MAP")
+                    .externalSourceId("osm:node:ranchi-" + i)
+                    .lastImportedAt(OffsetDateTime.now().minusDays(2))
+                    .isActive(true)
+                    .build();
+            placeRepository.save(p);
+        }
+
+        DiscoveryResult result = discoveryService.discoverPlacesDetailed(
+                "hospitals", "Ranchi", "HOSPITAL", lat, lng, 5000.0, false, 10
+        );
+
+        assertThat(result.status()).isEqualTo(DiscoveryStatus.LOCAL_FALLBACK);
+        assertThat(result.providerAvailable()).isTrue();
+        assertThat(result.liveCount()).isEqualTo(0);
+        assertThat(result.fallbackCount()).isGreaterThanOrEqualTo(5);
+        verify(mockPlaceDataProvider, never()).searchByPointAndRadius(anyDouble(), anyDouble(), anyDouble(), anyList());
+    }
+
+    @Test
+    @DisplayName("Stage 1G: forceLive=true bypasses local cache and queries external provider")
+    void testForceLiveTrueQueriesProviderEvenWhenSufficientLocalResultsExist() {
+        double lat = 23.3441;
+        double lng = 85.3096;
+        for (int i = 1; i <= 5; i++) {
+            Place p = Place.builder()
+                    .name("Ranchi Clinic " + i)
+                    .category("CLINIC")
+                    .address("Station Road " + i)
+                    .city("Ranchi")
+                    .state("Jharkhand")
+                    .country("India")
+                    .geom(geometryFactory.createPoint(new Coordinate(lng + (i * 0.0005), lat + (i * 0.0005))))
+                    .sourceName("OPEN_STREET_MAP")
+                    .externalSourceId("osm:node:ranchi-clinic-" + i)
+                    .lastImportedAt(OffsetDateTime.now().minusDays(1))
+                    .isActive(true)
+                    .build();
+            placeRepository.save(p);
+        }
+
+        OsmPlace liveClinic = new OsmPlace(
+                "osm:node:ranchi-clinic-live-99",
+                "Ranchi Live Refresh Clinic",
+                "CLINIC",
+                lat, lng,
+                "Circular Road", "Ranchi", "Jharkhand", "834001", "India",
+                null, null, null,
+                Map.of("amenity", "clinic"),
+                List.of()
+        );
+        when(mockPlaceDataProvider.searchByPointAndRadius(eq(lat), eq(lng), eq(5000.0), eq(List.of("CLINIC"))))
+                .thenReturn(List.of(liveClinic));
+
+        DiscoveryResult result = discoveryService.discoverPlacesDetailed(
+                "clinics", "Ranchi", "CLINIC", lat, lng, 5000.0, true, 10
+        );
+
+        assertThat(result.status()).isEqualTo(DiscoveryStatus.LIVE_RESULTS);
+        assertThat(result.liveCount()).isEqualTo(1);
+        assertThat(result.places()).anyMatch(p -> p.name().equals("Ranchi Live Refresh Clinic"));
+        verify(mockPlaceDataProvider).searchByPointAndRadius(eq(lat), eq(lng), eq(5000.0), eq(List.of("CLINIC")));
+    }
+
+    @Test
+    @DisplayName("Stage 1G: Small number of local records (< 5) does not suppress live discovery")
+    void testSmallNumberOfLocalRecordsDoesNotSuppressLiveDiscovery() {
+        double lat = 22.5726;
+        double lng = 88.3639;
+        for (int i = 1; i <= 2; i++) {
+            Place p = Place.builder()
+                    .name("Kolkata Local Pharmacy " + i)
+                    .category("PHARMACY")
+                    .address("Park Street " + i)
+                    .city("Kolkata")
+                    .state("West Bengal")
+                    .country("India")
+                    .geom(geometryFactory.createPoint(new Coordinate(lng + (i * 0.0005), lat + (i * 0.0005))))
+                    .sourceName("OPEN_STREET_MAP")
+                    .externalSourceId("osm:node:kolkata-pharm-" + i)
+                    .lastImportedAt(OffsetDateTime.now().minusDays(1))
+                    .isActive(true)
+                    .build();
+            placeRepository.save(p);
+        }
+
+        OsmPlace livePharmacy = new OsmPlace(
+                "osm:node:kolkata-pharm-live",
+                "Kolkata Live Pharmacy",
+                "PHARMACY",
+                lat, lng,
+                "Park Street", "Kolkata", "West Bengal", "700016", "India",
+                null, null, null,
+                Map.of("amenity", "pharmacy"),
+                List.of()
+        );
+        when(mockPlaceDataProvider.searchByPointAndRadius(eq(lat), eq(lng), eq(5000.0), eq(List.of("PHARMACY"))))
+                .thenReturn(List.of(livePharmacy));
+
+        DiscoveryResult result = discoveryService.discoverPlacesDetailed(
+                "pharmacies", "Kolkata", "PHARMACY", lat, lng, 5000.0, false, 10
+        );
+
+        assertThat(result.status()).isEqualTo(DiscoveryStatus.LIVE_RESULTS);
+        verify(mockPlaceDataProvider).searchByPointAndRadius(eq(lat), eq(lng), eq(5000.0), eq(List.of("PHARMACY")));
+    }
+
+    @Test
+    @DisplayName("Stage 1G: Stale local records (> 30 days) trigger live refresh even when forceLive=false")
+    void testStaleLocalRecordsTriggerLiveDiscovery() {
+        double lat = 19.0760;
+        double lng = 72.8777;
+        for (int i = 1; i <= 5; i++) {
+            Place p = Place.builder()
+                    .name("Stale Mumbai Bank " + i)
+                    .category("BANK")
+                    .address("Fort " + i)
+                    .city("Mumbai")
+                    .state("Maharashtra")
+                    .country("India")
+                    .geom(geometryFactory.createPoint(new Coordinate(lng + (i * 0.0005), lat + (i * 0.0005))))
+                    .sourceName("OPEN_STREET_MAP")
+                    .externalSourceId("osm:node:mumbai-stale-" + i)
+                    .lastImportedAt(OffsetDateTime.now().minusDays(45))
+                    .isActive(true)
+                    .build();
+            placeRepository.save(p);
+        }
+
+        OsmPlace liveBank = new OsmPlace(
+                "osm:node:mumbai-bank-fresh",
+                "Fresh Mumbai Bank",
+                "BANK",
+                lat, lng,
+                "Nariman Point", "Mumbai", "Maharashtra", "400021", "India",
+                null, null, null,
+                Map.of("amenity", "bank"),
+                List.of()
+        );
+        when(mockPlaceDataProvider.searchByPointAndRadius(eq(lat), eq(lng), eq(5000.0), eq(List.of("BANK"))))
+                .thenReturn(List.of(liveBank));
+
+        DiscoveryResult result = discoveryService.discoverPlacesDetailed(
+                "banks", "Mumbai", "BANK", lat, lng, 5000.0, false, 10
+        );
+
+        assertThat(result.status()).isEqualTo(DiscoveryStatus.LIVE_RESULTS);
+        verify(mockPlaceDataProvider).searchByPointAndRadius(eq(lat), eq(lng), eq(5000.0), eq(List.of("BANK")));
     }
 }
