@@ -37,6 +37,7 @@ import {
   Hotel as HotelIcon,
   Bus,
   Plane,
+  RefreshCw,
 } from 'lucide-react';
 import { PageLayout } from '../components/layout/PageLayout';
 import { StatusBadge } from '../components/common/StatusBadge';
@@ -45,6 +46,8 @@ import { placeService } from '../services/placeService';
 import { Place, PageMetadata, NormalizedPlacesResult, CategoryMeta } from '../types/place';
 import {
   normalizeAnyPlacesResponse,
+  applyDiscoveryFiltersAndPagination,
+  filterPlacesByFeatures,
   getCategoryLabel,
   isDeprecatedCategory,
   mergeAndDeduplicatePlaces,
@@ -141,6 +144,7 @@ export const ExplorePage: React.FC = () => {
   const [selectedPlaceId, setSelectedPlaceId] = useState<string | null>(null);
   const [showMapView, setShowMapView] = useState<boolean>(true);
   const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [isRefreshingLive, setIsRefreshingLive] = useState<boolean>(false);
   const [apiError, setApiError] = useState<string | null>(null);
 
   // Dynamic Category Registry State
@@ -395,23 +399,25 @@ export const ExplorePage: React.FC = () => {
   }, [backendCategories]);
 
   // Query Places from Backend
-  const loadPlaces = useCallback(async () => {
+  const loadPlaces = useCallback(async (pageOverride?: number, forceLiveOverride?: boolean) => {
+    const targetPage = typeof pageOverride === 'number' ? pageOverride : 0;
+    const effectiveForceLive = forceLiveOverride ?? isForceLive;
     setIsLoading(true);
     setApiError(null);
 
     try {
       if (isNearbyActive && userLocation) {
-        if (isLiveDiscoveryMode) {
+        if (isLiveDiscoveryMode || forceLiveOverride) {
           // Live Dynamic Discovery via OpenStreetMap and Provider Engine
           const discoveryData = await placeService.discoverPlaces({
             lat: userLocation.lat,
             lng: userLocation.lng,
             radius: clampRadius(radiusMeters),
             category: selectedCategory !== 'ALL' ? selectedCategory : undefined,
-            forceLive: isForceLive,
+            forceLive: effectiveForceLive,
             limit: 50,
           });
-          const normalized = normalizeAnyPlacesResponse(discoveryData, currentPage, pageSize);
+          const normalized = normalizeAnyPlacesResponse(discoveryData, targetPage, pageSize, selectedFeatures);
           setNormalizedResult(normalized);
           const combined = mergeAndDeduplicatePlaces(normalized.items, aiResolvedPlacesRef.current);
           setPlaces(combined);
@@ -419,18 +425,19 @@ export const ExplorePage: React.FC = () => {
             setPageMetadata(normalized.springPage);
           }
         } else {
-          // PostGIS Nearby Search with optional category filter
+          // PostGIS Nearby Search with optional category filter + client-side Four-State feature filter
           const data = await placeService.getNearbyPlaces({
             lat: userLocation.lat,
             lng: userLocation.lng,
             radiusMeters: clampRadius(radiusMeters),
             category: selectedCategory !== 'ALL' ? selectedCategory : undefined,
-            page: currentPage,
+            page: targetPage,
             size: pageSize,
           });
-          const normalized = normalizeAnyPlacesResponse(data, currentPage, pageSize);
-          setNormalizedResult(normalized);
-          const combined = mergeAndDeduplicatePlaces(normalized.items, aiResolvedPlacesRef.current);
+          const normalized = normalizeAnyPlacesResponse(data, targetPage, pageSize, selectedFeatures);
+          const filteredItems = filterPlacesByFeatures(normalized.items, selectedFeatures);
+          setNormalizedResult({ ...normalized, items: filteredItems });
+          const combined = mergeAndDeduplicatePlaces(filteredItems, aiResolvedPlacesRef.current);
           setPlaces(combined);
           if (normalized.springPage) {
             setPageMetadata(normalized.springPage);
@@ -438,15 +445,15 @@ export const ExplorePage: React.FC = () => {
         }
       } else {
         // Standard Search: Supports Live Discovery if enabled and user supplied query/city
-        if (isLiveDiscoveryMode && (searchQuery.trim() || cityFilter.trim())) {
+        if ((isLiveDiscoveryMode || forceLiveOverride) && (searchQuery.trim() || cityFilter.trim())) {
           const discoveryData = await placeService.discoverPlaces({
             q: searchQuery.trim() || undefined,
             city: cityFilter.trim() || undefined,
             category: selectedCategory !== 'ALL' ? selectedCategory : undefined,
-            forceLive: isForceLive,
+            forceLive: effectiveForceLive,
             limit: 50,
           });
-          const normalized = normalizeAnyPlacesResponse(discoveryData, currentPage, pageSize);
+          const normalized = normalizeAnyPlacesResponse(discoveryData, targetPage, pageSize, selectedFeatures);
           setNormalizedResult(normalized);
           const combined = mergeAndDeduplicatePlaces(normalized.items, aiResolvedPlacesRef.current);
           setPlaces(combined);
@@ -460,11 +467,11 @@ export const ExplorePage: React.FC = () => {
             city: cityFilter.trim() || undefined,
             state: stateFilter.trim() || undefined,
             features: selectedFeatures.length > 0 ? selectedFeatures : undefined,
-            page: currentPage,
+            page: targetPage,
             size: pageSize,
             sort: 'name,asc',
           });
-          const normalized = normalizeAnyPlacesResponse(data, currentPage, pageSize);
+          const normalized = normalizeAnyPlacesResponse(data, targetPage, pageSize, selectedFeatures);
           setNormalizedResult(normalized);
           const combined = mergeAndDeduplicatePlaces(normalized.items, aiResolvedPlacesRef.current);
           setPlaces(combined);
@@ -491,14 +498,61 @@ export const ExplorePage: React.FC = () => {
     cityFilter,
     stateFilter,
     selectedFeatures,
-    currentPage,
     pageSize,
   ]);
 
-  // Trigger query on parameter change
+  // Trigger query on search/location/category/mode change (never on client-side page change)
   useEffect(() => {
-    loadPlaces();
+    setCurrentPage(0);
+    loadPlaces(0);
   }, [loadPlaces]);
+
+  // Client-side pagination for DISCOVERY mode; server-side pagination for PAGINATED mode
+  const handlePageChange = useCallback(
+    (nextPage: number) => {
+      const clampedPage = Math.max(0, nextPage);
+      setCurrentPage(clampedPage);
+      if (normalizedResult?.mode === 'DISCOVERY') {
+        const updated = applyDiscoveryFiltersAndPagination(
+          normalizedResult,
+          selectedFeatures,
+          clampedPage,
+          pageSize
+        );
+        setNormalizedResult(updated);
+        setPlaces(mergeAndDeduplicatePlaces(updated.items, aiResolvedPlacesRef.current));
+        return;
+      }
+      loadPlaces(clampedPage);
+    },
+    [normalizedResult, selectedFeatures, pageSize, loadPlaces]
+  );
+
+  const handleRefreshLive = useCallback(async () => {
+    setIsRefreshingLive(true);
+    setCurrentPage(0);
+    try {
+      if (clickedLocation) {
+        const discoveryData = await placeService.discoverPlaces({
+          lat: clickedLocation.lat,
+          lng: clickedLocation.lng,
+          radius: clampRadius(radiusMeters),
+          category: selectedCategory !== 'ALL' ? selectedCategory : undefined,
+          forceLive: true,
+          limit: 50,
+        });
+        const normalized = normalizeAnyPlacesResponse(discoveryData, 0, pageSize, selectedFeatures);
+        setNormalizedResult(normalized);
+        setPlaces(mergeAndDeduplicatePlaces(normalized.items, aiResolvedPlacesRef.current));
+      } else {
+        await loadPlaces(0, true);
+      }
+    } catch (err: unknown) {
+      setApiError(err instanceof Error ? err.message : 'Live refresh failed.');
+    } finally {
+      setIsRefreshingLive(false);
+    }
+  }, [clickedLocation, radiusMeters, selectedCategory, pageSize, selectedFeatures, loadPlaces]);
 
   // Handle User Geolocation explicitly (Privacy compliant: only called on explicit user click)
   const handleUseMyLocation = () => {
@@ -591,8 +645,9 @@ export const ExplorePage: React.FC = () => {
         forceLive: isForceLive,
         limit: 50,
       });
-      const normalized = normalizeAnyPlacesResponse(discoveryData, 0, 50);
+      const normalized = normalizeAnyPlacesResponse(discoveryData, 0, pageSize, selectedFeatures);
       setNormalizedResult(normalized);
+      setCurrentPage(0);
       const combined = mergeAndDeduplicatePlaces(normalized.items, aiResolvedPlacesRef.current);
       setPlaces(combined);
       if (normalized.springPage) setPageMetadata(normalized.springPage);
@@ -603,7 +658,7 @@ export const ExplorePage: React.FC = () => {
       setIsMapClickSearching(false);
       setIsLoading(false);
     }
-  }, [selectedCategory, isForceLive]);
+  }, [selectedCategory, isForceLive, pageSize, selectedFeatures]);
 
   const handleClearClickedLocation = useCallback(() => {
     setClickedLocation(null);
@@ -692,8 +747,9 @@ export const ExplorePage: React.FC = () => {
           forceLive: isForceLive,
           limit: 50,
         });
-        const normalized = normalizeAnyPlacesResponse(discoveryData, 0, 50);
+        const normalized = normalizeAnyPlacesResponse(discoveryData, 0, pageSize, selectedFeatures);
         setNormalizedResult(normalized);
+        setCurrentPage(0);
         const combined = mergeAndDeduplicatePlaces(normalized.items, aiResolvedPlacesRef.current);
         setPlaces(combined);
         if (normalized.springPage) {
@@ -708,9 +764,11 @@ export const ExplorePage: React.FC = () => {
           category: selectedCategory !== 'ALL' ? selectedCategory : undefined,
           size: 50,
         });
-        const normalized = normalizeAnyPlacesResponse(data, 0, 50);
-        setNormalizedResult(normalized);
-        const combined = mergeAndDeduplicatePlaces(normalized.items, aiResolvedPlacesRef.current);
+        const normalized = normalizeAnyPlacesResponse(data, 0, 50, selectedFeatures);
+        const filteredItems = filterPlacesByFeatures(normalized.items, selectedFeatures);
+        setNormalizedResult({ ...normalized, items: filteredItems });
+        setCurrentPage(0);
+        const combined = mergeAndDeduplicatePlaces(filteredItems, aiResolvedPlacesRef.current);
         setPlaces(combined);
         if (normalized.springPage) {
           setPageMetadata(normalized.springPage);
@@ -1494,6 +1552,16 @@ export const ExplorePage: React.FC = () => {
                   </p>
                 </div>
               </div>
+              <button
+                type="button"
+                onClick={handleRefreshLive}
+                disabled={isRefreshingLive || isLoading}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/90 hover:bg-white text-[#102A43] border border-slate-200 text-xs font-bold shadow-2xs transition-colors cursor-pointer disabled:opacity-50 shrink-0"
+                title="Bypass local cache and refresh live results from OpenStreetMap"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 text-[#0F766E] ${isRefreshingLive ? 'animate-spin' : ''}`} />
+                <span>{isRefreshingLive ? 'Refreshing...' : 'Refresh Live'}</span>
+              </button>
             </div>
           )}
 
@@ -1541,7 +1609,7 @@ export const ExplorePage: React.FC = () => {
               <h3 className="font-bold text-slate-900">Failed to query places</h3>
               <p className="text-xs text-slate-600 mt-1 mb-4">{apiError}</p>
               <button
-                onClick={loadPlaces}
+                onClick={() => loadPlaces(currentPage)}
                 className="px-4 py-2 bg-slate-900 text-white rounded-xl text-xs font-semibold hover:bg-slate-800 transition-colors cursor-pointer"
               >
                 Retry Request
@@ -1703,7 +1771,7 @@ export const ExplorePage: React.FC = () => {
             <div className="flex items-center justify-between p-4 bg-white rounded-2xl border border-slate-200 text-xs">
               <button
                 type="button"
-                onClick={() => setCurrentPage((p) => Math.max(0, p - 1))}
+                onClick={() => handlePageChange(Math.max(0, effectiveCurrentPage - 1))}
                 disabled={!canGoPrevious}
                 className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:pointer-events-none cursor-pointer"
               >
@@ -1718,7 +1786,7 @@ export const ExplorePage: React.FC = () => {
 
               <button
                 type="button"
-                onClick={() => setCurrentPage((p) => Math.min(effectiveTotalPages - 1, p + 1))}
+                onClick={() => handlePageChange(Math.min(effectiveTotalPages - 1, effectiveCurrentPage + 1))}
                 disabled={!canGoNext}
                 className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:pointer-events-none cursor-pointer"
               >

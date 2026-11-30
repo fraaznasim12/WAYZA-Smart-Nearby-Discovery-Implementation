@@ -185,7 +185,17 @@ public class PlaceDiscoveryService {
             localMatching = placeService.getNearbyPlaces(centerLat, centerLng, searchRadius, resolvedCategory, PageRequest.of(0, maxResults)).getContent();
         }
 
-        // 5. Check Provider Availability
+        // 5. Local-first short-circuit BEFORE any external availability probe when forceLive=false
+        // and local database already has sufficient, fresh, category-matched, non-demo coverage.
+        if (!forceLive && hasSufficientFreshLocalResults(localMatching, resolvedCategory, maxResults)) {
+            log.info("Serving {} fresh local records for category='{}' without external availability probe (forceLive=false).",
+                    localMatching.size(), resolvedCategory);
+            return new DiscoveryResult(localMatching, DiscoveryStatus.LOCAL_FALLBACK,
+                    "Serving " + localMatching.size() + " fresh local database records.",
+                    0, localMatching.size(), true);
+        }
+
+        // 6. Check Provider Availability
         boolean providerAvailable = false;
         try {
             providerAvailable = placeDataProvider != null && placeDataProvider.isAvailable();
@@ -202,16 +212,6 @@ public class PlaceDiscoveryService {
             log.warn("PlaceDataProvider unavailable and no local matching records found.");
             return new DiscoveryResult(List.of(), DiscoveryStatus.PROVIDER_UNAVAILABLE,
                     "External data provider unavailable and no local matching records found.", 0, 0, false);
-        }
-
-        // 5b. Local-first short-circuit when forceLive=false and local database already has sufficient, fresh,
-        // category-matched, non-demo coverage for the requested location.
-        if (!forceLive && hasSufficientFreshLocalResults(localMatching, resolvedCategory, maxResults)) {
-            log.info("Serving {} fresh local records for category='{}' without redundant upstream query (forceLive=false).",
-                    localMatching.size(), resolvedCategory);
-            return new DiscoveryResult(localMatching, DiscoveryStatus.LOCAL_FALLBACK,
-                    "Serving " + localMatching.size() + " fresh local database records.",
-                    0, localMatching.size(), true);
         }
 
         // 6. Execute External Provider Discovery

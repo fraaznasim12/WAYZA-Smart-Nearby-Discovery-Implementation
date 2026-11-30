@@ -483,6 +483,7 @@ class PlaceDiscoveryServiceTest {
         assertThat(result.providerAvailable()).isTrue();
         assertThat(result.liveCount()).isEqualTo(0);
         assertThat(result.fallbackCount()).isGreaterThanOrEqualTo(5);
+        verify(mockPlaceDataProvider, never()).isAvailable();
         verify(mockPlaceDataProvider, never()).searchByPointAndRadius(anyDouble(), anyDouble(), anyDouble(), anyList());
     }
 
@@ -528,6 +529,7 @@ class PlaceDiscoveryServiceTest {
         assertThat(result.status()).isEqualTo(DiscoveryStatus.LIVE_RESULTS);
         assertThat(result.liveCount()).isEqualTo(1);
         assertThat(result.places()).anyMatch(p -> p.name().equals("Ranchi Live Refresh Clinic"));
+        verify(mockPlaceDataProvider).isAvailable();
         verify(mockPlaceDataProvider).searchByPointAndRadius(eq(lat), eq(lng), eq(5000.0), eq(List.of("CLINIC")));
     }
 

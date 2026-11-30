@@ -83,13 +83,57 @@ export function normalizePagedResponse(response: PagedPlacesResponse | null | un
 }
 
 /**
+ * Filters places by required accessibility feature codes using strict AND semantics:
+ * a place matches if and only if EVERY code in `requiredFeatures` has a corresponding
+ * feature record with `status === 'AVAILABLE'`.
+ *
+ * `UNKNOWN`, `NOT_AVAILABLE`, and `NOT_VERIFIED` are never treated as accessible.
+ * Does not mutate the input `places` array or any `Place` / feature objects.
+ */
+export function filterPlacesByFeatures(
+  places: Place[],
+  requiredFeatures: string[] | null | undefined
+): Place[] {
+  if (!Array.isArray(places)) return [];
+  if (!Array.isArray(requiredFeatures) || requiredFeatures.length === 0) {
+    return [...places];
+  }
+
+  const normalizedCodes = Array.from(
+    new Set(
+      requiredFeatures
+        .map((c) => (typeof c === 'string' ? c.trim().toUpperCase() : ''))
+        .filter((c) => c.length > 0)
+    )
+  );
+
+  if (normalizedCodes.length === 0) {
+    return [...places];
+  }
+
+  return places.filter((place) => {
+    const features = Array.isArray(place?.features) ? place.features : [];
+    return normalizedCodes.every((code) =>
+      features.some(
+        (f) =>
+          typeof f?.featureType === 'string' &&
+          f.featureType.toUpperCase() === code &&
+          f.status === 'AVAILABLE'
+      )
+    );
+  });
+}
+
+/**
  * Normalizes a flat DiscoveryResult into a type-safe NormalizedPlacesResult.
- * Handles client-side pagination explicitly and accurately without fabricating Spring PageMetadata.
+ * Handles client-side feature filtering (AND semantics) and pagination explicitly
+ * without mutating `result.places` or fabricating Spring PageMetadata.
  */
 export function normalizeDiscoveryResponse(
   result: PlaceDiscoveryResult | null | undefined,
   clientPage = 0,
-  pageSize = 10
+  pageSize = 10,
+  requiredFeatures: string[] = []
 ): NormalizedPlacesResult {
   if (!result || !Array.isArray(result.places)) {
     return {
@@ -114,13 +158,14 @@ export function normalizeDiscoveryResponse(
   }
 
   const allPlaces = result.places;
-  const totalItems = allPlaces.length;
+  const filteredPlaces = filterPlacesByFeatures(allPlaces, requiredFeatures);
+  const totalItems = filteredPlaces.length;
   const safePageSize = Math.max(1, pageSize);
   const totalPages = Math.max(1, Math.ceil(totalItems / safePageSize));
   const safePage = Math.max(0, Math.min(clientPage, totalPages - 1));
 
   const startIndex = safePage * safePageSize;
-  const paginatedSlice = allPlaces.slice(startIndex, startIndex + safePageSize);
+  const paginatedSlice = filteredPlaces.slice(startIndex, startIndex + safePageSize);
 
   return {
     mode: 'DISCOVERY',
@@ -144,20 +189,53 @@ export function normalizeDiscoveryResponse(
 }
 
 /**
+ * Re-applies feature filtering and client-side pagination to an already-fetched
+ * DISCOVERY NormalizedPlacesResult without issuing another network request.
+ */
+export function applyDiscoveryFiltersAndPagination(
+  existing: NormalizedPlacesResult,
+  requiredFeatures: string[] = [],
+  clientPage = 0,
+  pageSize = existing.pageSize || 10
+): NormalizedPlacesResult {
+  const allPlaces = Array.isArray(existing.allPlaces) ? existing.allPlaces : [];
+  const filteredPlaces = filterPlacesByFeatures(allPlaces, requiredFeatures);
+  const totalItems = filteredPlaces.length;
+  const safePageSize = Math.max(1, pageSize);
+  const totalPages = Math.max(1, Math.ceil(totalItems / safePageSize));
+  const safePage = Math.max(0, Math.min(clientPage, totalPages - 1));
+  const startIndex = safePage * safePageSize;
+  const paginatedSlice = filteredPlaces.slice(startIndex, startIndex + safePageSize);
+
+  return {
+    ...existing,
+    items: paginatedSlice,
+    allPlaces,
+    totalItems,
+    currentPage: safePage,
+    totalPages,
+    pageSize: safePageSize,
+    hasPreviousPage: safePage > 0,
+    hasNextPage: safePage < totalPages - 1,
+  };
+}
+
+/**
  * Universal safe normalizer that automatically discriminates between PagedPlacesResponse,
  * DiscoveryResult, or unexpected malformed payloads.
  */
 export function normalizeAnyPlacesResponse(
   data: unknown,
   clientPage = 0,
-  pageSize = 10
+  pageSize = 10,
+  requiredFeatures: string[] = []
 ): NormalizedPlacesResult {
   if (isPagedPlacesResponse(data)) {
     return normalizePagedResponse(data);
   }
 
   if (isDiscoveryResult(data)) {
-    return normalizeDiscoveryResponse(data, clientPage, pageSize);
+    return normalizeDiscoveryResponse(data, clientPage, pageSize, requiredFeatures);
   }
 
   // Graceful fallback for unexpected or empty objects

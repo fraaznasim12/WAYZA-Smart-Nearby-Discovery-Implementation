@@ -40,29 +40,74 @@ public class OpenStreetMapOverpassProvider implements PlaceDataProvider {
     @Value("${accessmap.osm.overpass-endpoint:https://overpass-api.de/api/interpreter}")
     private String overpassEndpoint;
 
+    @Value("${accessmap.osm.fallback-endpoints:}")
+    private List<String> fallbackEndpoints = List.of();
+
     @Value("${accessmap.osm.enabled:true}")
-    private boolean osmEnabled;
+    private boolean osmEnabled = true;
 
     @Value("${accessmap.osm.timeout-seconds:15}")
-    private int timeoutSeconds;
+    private int timeoutSeconds = 15;
 
     @Value("${accessmap.osm.rate-limit-ms:1000}")
-    private long rateLimitMs;
+    private long rateLimitMs = 1000;
 
     @Value("${accessmap.osm.cache-ttl-minutes:15}")
-    private long cacheTtlMinutes;
+    private long cacheTtlMinutes = 15;
 
     @Value("${accessmap.osm.max-retries:2}")
-    private int maxRetries;
+    private int maxRetries = 2;
 
     private final ObjectMapper objectMapper = new ObjectMapper();
-    private final HttpClient httpClient = HttpClient.newBuilder()
+    private HttpClient httpClient = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(10))
             .build();
 
     private final Map<String, CacheEntry> cache = new ConcurrentHashMap<>();
     private volatile long lastRequestTimestamp = 0L;
     private volatile long retryAfterUntilTimestamp = 0L;
+
+    void setHttpClient(HttpClient httpClient) {
+        if (httpClient != null) {
+            this.httpClient = httpClient;
+        }
+    }
+
+    void setEndpoints(String primaryEndpoint, List<String> fallbackEndpoints) {
+        this.overpassEndpoint = primaryEndpoint;
+        this.fallbackEndpoints = fallbackEndpoints != null ? fallbackEndpoints : List.of();
+    }
+
+    void setRetryAndRateLimitConfig(int maxRetries, long rateLimitMs, int timeoutSeconds) {
+        this.maxRetries = maxRetries;
+        this.rateLimitMs = rateLimitMs;
+        this.timeoutSeconds = timeoutSeconds;
+    }
+
+    long getRetryAfterUntilTimestamp() {
+        return retryAfterUntilTimestamp;
+    }
+
+    void resetRateLimitState() {
+        this.lastRequestTimestamp = 0L;
+        this.retryAfterUntilTimestamp = 0L;
+        this.cache.clear();
+    }
+
+    List<String> getConfiguredEndpoints() {
+        LinkedHashSet<String> endpoints = new LinkedHashSet<>();
+        if (overpassEndpoint != null && !overpassEndpoint.isBlank()) {
+            endpoints.add(overpassEndpoint.trim());
+        }
+        if (fallbackEndpoints != null) {
+            for (String ep : fallbackEndpoints) {
+                if (ep != null && !ep.isBlank()) {
+                    endpoints.add(ep.trim());
+                }
+            }
+        }
+        return List.copyOf(endpoints);
+    }
 
     // -------------------------------------------------------------------------
     // Category Mappings
@@ -159,19 +204,31 @@ public class OpenStreetMapOverpassProvider implements PlaceDataProvider {
     public boolean isAvailable() {
         if (!osmEnabled) return false;
         if (System.currentTimeMillis() < retryAfterUntilTimestamp) return false;
-        try {
-            HttpRequest req = HttpRequest.newBuilder()
-                    .uri(URI.create(overpassEndpoint + "?data=[out:json];out%200;"))
-                    .timeout(Duration.ofSeconds(5))
-                    .header("User-Agent", "AccessMap-Platform/2.0 (contact@accessmap.local)")
-                    .GET()
-                    .build();
-            HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
-            return resp.statusCode() == 200;
-        } catch (Exception e) {
-            log.debug("OSM Overpass availability check failed: {}", e.getMessage());
-            return false;
+
+        for (String endpoint : getConfiguredEndpoints()) {
+            try {
+                HttpRequest req = HttpRequest.newBuilder()
+                        .uri(URI.create(endpoint + "?data=[out:json];out%200;"))
+                        .timeout(Duration.ofSeconds(5))
+                        .header("User-Agent", "AccessMap-Platform/2.0 (contact@accessmap.local)")
+                        .GET()
+                        .build();
+                HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
+                if (resp.statusCode() == 429) {
+                    applyRateLimitBackoff(resp);
+                    return false;
+                }
+                if (resp.statusCode() == 200) {
+                    return true;
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            } catch (Exception e) {
+                log.debug("OSM Overpass availability check failed for {}: {}", endpoint, e.getMessage());
+            }
         }
+        return false;
     }
 
     @Override
@@ -184,10 +241,6 @@ public class OpenStreetMapOverpassProvider implements PlaceDataProvider {
             return List.of();
         }
 
-        if (System.currentTimeMillis() < retryAfterUntilTimestamp) {
-            log.warn("OSM Overpass temporarily suspended due to previous HTTP 429 Rate Limit. Serving from cache if available.");
-        }
-
         String cacheKey = buildCacheKey(south, west, north, east, categories);
         CacheEntry cached = cache.get(cacheKey);
         if (cached != null && !cached.isExpired(cacheTtlMinutes)) {
@@ -195,8 +248,13 @@ public class OpenStreetMapOverpassProvider implements PlaceDataProvider {
             return cached.results();
         }
 
+        if (System.currentTimeMillis() < retryAfterUntilTimestamp) {
+            log.warn("OSM Overpass temporarily suspended due to previous HTTP 429 Rate Limit. Skipping upstream call.");
+            return List.of();
+        }
+
         String query = buildOverpassQuery(south, west, north, east, categories);
-        List<OsmPlace> results = executeWithRetry(query, 0);
+        List<OsmPlace> results = executeWithFailover(query);
 
         if (!results.isEmpty()) {
             cache.put(cacheKey, new CacheEntry(System.currentTimeMillis(), results));
@@ -205,15 +263,36 @@ public class OpenStreetMapOverpassProvider implements PlaceDataProvider {
         return results;
     }
 
-    private List<OsmPlace> executeWithRetry(String query, int attempt) {
+    private record EndpointAttemptResult(List<OsmPlace> places, boolean succeeded, boolean rateLimited) {}
+
+    private List<OsmPlace> executeWithFailover(String query) {
+        List<String> endpoints = getConfiguredEndpoints();
+        for (int i = 0; i < endpoints.size(); i++) {
+            String endpoint = endpoints.get(i);
+            EndpointAttemptResult result = executeWithRetryOnEndpoint(endpoint, query, 0);
+            if (result.rateLimited()) {
+                // Respect HTTP 429 globally: never rotate mirrors to bypass rate limits.
+                return List.of();
+            }
+            if (result.succeeded()) {
+                return result.places();
+            }
+            if (i < endpoints.size() - 1) {
+                log.warn("OSM Overpass endpoint {} failed; failing over to next configured endpoint.", endpoint);
+            }
+        }
+        return List.of();
+    }
+
+    private EndpointAttemptResult executeWithRetryOnEndpoint(String endpoint, String query, int attempt) {
         if (System.currentTimeMillis() < retryAfterUntilTimestamp) {
-            return List.of();
+            return new EndpointAttemptResult(List.of(), false, true);
         }
         enforceRateLimit();
 
         try {
             String encodedQuery = URLEncoder.encode(query, StandardCharsets.UTF_8);
-            String url = overpassEndpoint + "?data=" + encodedQuery;
+            String url = endpoint + "?data=" + encodedQuery;
 
             HttpRequest req = HttpRequest.newBuilder()
                     .uri(URI.create(url))
@@ -227,50 +306,56 @@ public class OpenStreetMapOverpassProvider implements PlaceDataProvider {
             HttpResponse<String> response = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
 
             if (response.statusCode() == 429) {
-                long retryAfterSec = 30;
-                var retryAfterHeader = response.headers().firstValue("Retry-After");
-                if (retryAfterHeader.isPresent()) {
-                    try {
-                        retryAfterSec = Long.parseLong(retryAfterHeader.get());
-                    } catch (NumberFormatException ignored) {}
-                }
-                retryAfterUntilTimestamp = System.currentTimeMillis() + (retryAfterSec * 1000L);
-                log.warn("OSM Overpass returned HTTP 429 Rate Limit. Backing off for {}s.", retryAfterSec);
-                return List.of();
+                applyRateLimitBackoff(response);
+                return new EndpointAttemptResult(List.of(), false, true);
             }
 
             if (response.statusCode() != 200) {
-                log.warn("OSM Overpass returned HTTP {}: {}", response.statusCode(),
-                        response.body().length() > 200 ? response.body().substring(0, 200) : response.body());
-                return retryOrEmpty(query, attempt, "HTTP " + response.statusCode());
+                String body = response.body() != null ? response.body() : "";
+                log.warn("OSM Overpass ({}) returned HTTP {}: {}", endpoint, response.statusCode(),
+                        body.length() > 200 ? body.substring(0, 200) : body);
+                return retryOrFailEndpoint(endpoint, query, attempt, "HTTP " + response.statusCode());
             }
 
-            return parseOverpassResponse(response.body());
+            return new EndpointAttemptResult(parseOverpassResponse(response.body()), true, false);
 
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            log.warn("OSM Overpass request interrupted on attempt {}: {}", attempt, e.getMessage());
-            return List.of();
+            log.warn("OSM Overpass request interrupted on attempt {} ({}): {}", attempt, endpoint, e.getMessage());
+            return new EndpointAttemptResult(List.of(), false, false);
         } catch (Exception e) {
-            log.warn("OSM Overpass request failed on attempt {}: {}", attempt, e.getMessage());
-            return retryOrEmpty(query, attempt, e.getMessage());
+            log.warn("OSM Overpass request failed on attempt {} ({}): {}", attempt, endpoint, e.getMessage());
+            return retryOrFailEndpoint(endpoint, query, attempt, e.getMessage());
         }
     }
 
-    private List<OsmPlace> retryOrEmpty(String query, int attempt, String reason) {
+    private EndpointAttemptResult retryOrFailEndpoint(String endpoint, String query, int attempt, String reason) {
         if (attempt < maxRetries) {
             long backoffMs = (long) Math.pow(2, attempt) * 2000L;
-            log.info("Retrying OSM Overpass in {}ms (attempt {}/{}). Reason: {}", backoffMs, attempt + 1, maxRetries, reason);
+            log.info("Retrying OSM Overpass ({}) in {}ms (attempt {}/{}). Reason: {}",
+                    endpoint, backoffMs, attempt + 1, maxRetries, reason);
             try {
                 Thread.sleep(backoffMs);
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
-                return List.of();
+                return new EndpointAttemptResult(List.of(), false, false);
             }
-            return executeWithRetry(query, attempt + 1);
+            return executeWithRetryOnEndpoint(endpoint, query, attempt + 1);
         }
-        log.warn("OSM Overpass: all {} retries exhausted. Returning empty list. Reason: {}", maxRetries, reason);
-        return List.of();
+        log.warn("OSM Overpass ({}): all {} retries exhausted. Reason: {}", endpoint, maxRetries, reason);
+        return new EndpointAttemptResult(List.of(), false, false);
+    }
+
+    private void applyRateLimitBackoff(HttpResponse<?> response) {
+        long retryAfterSec = 30;
+        var retryAfterHeader = response.headers().firstValue("Retry-After");
+        if (retryAfterHeader.isPresent()) {
+            try {
+                retryAfterSec = Math.max(1L, Long.parseLong(retryAfterHeader.get().trim()));
+            } catch (NumberFormatException ignored) {}
+        }
+        retryAfterUntilTimestamp = System.currentTimeMillis() + (retryAfterSec * 1000L);
+        log.warn("OSM Overpass returned HTTP 429 Rate Limit. Backing off for {}s.", retryAfterSec);
     }
 
     private void enforceRateLimit() {

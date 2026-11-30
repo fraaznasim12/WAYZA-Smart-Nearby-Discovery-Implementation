@@ -98,6 +98,8 @@ accessmap:
   osm:
     # Overpass API endpoint. Can be replaced with a self-hosted or mirror instance.
     overpass-endpoint: ${OVERPASS_ENDPOINT:https://overpass-api.de/api/interpreter}
+    # Optional comma-separated list of explicitly configured fallback Overpass endpoints.
+    fallback-endpoints: ${OVERPASS_FALLBACK_ENDPOINTS:}
     # Set to false to disable all OSM provider calls (useful for CI or offline environments)
     enabled: ${OSM_ENABLED:true}
     timeout-seconds: ${OSM_TIMEOUT_SECONDS:15}

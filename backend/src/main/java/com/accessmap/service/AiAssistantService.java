@@ -61,14 +61,24 @@ public class AiAssistantService {
     // Task 5: Dynamic Place Discovery Engine
     private final PlaceDiscoveryService placeDiscoveryService;
 
-    private static final Set<String> KNOWN_CATEGORIES = Set.of(
-            "HOSPITAL", "CLINIC", "DOCTORS", "PHARMACY", "DIAGNOSTIC_CENTRE", "MEDICAL_CENTRE",
-            "COLLEGE", "UNIVERSITY", "SCHOOL", "LIBRARY",
-            "RAILWAY_STATION", "METRO_STATION", "BUS_STATION", "TRANSIT_STATION",
-            "PUBLIC_TOILET", "PUBLIC_OFFICE", "COMMUNITY_CENTRE", "PARK",
-            "RESTAURANT", "CAFE", "HOTEL", "SHOPPING_MALL", "SUPERMARKET",
-            "BANK", "ATM", "PARKING", "THEATER", "RETAIL", "ENTERTAINMENT"
-    );
+    private static final double DEFAULT_NEARBY_RADIUS_METERS = 5000.0;
+
+    private Set<String> getKnownCategoryCodes() {
+        LinkedHashSet<String> codes = new LinkedHashSet<>();
+        if (placeDiscoveryService != null) {
+            for (PlaceDiscoveryService.CategoryMeta meta : placeDiscoveryService.getSupportedCategories()) {
+                if (meta.code() != null && !meta.code().isBlank()) {
+                    codes.add(meta.code().trim().toUpperCase());
+                }
+            }
+        }
+        // Tolerate legacy/historical category codes for backward compatibility with existing records
+        codes.add("TRANSIT_STATION");
+        codes.add("RETAIL");
+        codes.add("THEATER");
+        codes.add("ENTERTAINMENT");
+        return Set.copyOf(codes);
+    }
 
     private static final Pattern DEVANAGARI_PATTERN = Pattern.compile("\\p{IsDevanagari}");
     private static final Pattern SPANISH_PATTERN = Pattern.compile("\\b(tiene|dónde|donde|accesible|silla|ruedas|baño|rampa|ascensor|hospital|colegio|escuela)\\b", Pattern.CASE_INSENSITIVE);
@@ -86,11 +96,14 @@ public class AiAssistantService {
 
         // Execute query through real PlaceService
         Page<PlaceDto> pageResults;
-        if (request.latitude() != null && request.longitude() != null && request.radiusMeters() != null) {
+        boolean hasCoordinates = request.latitude() != null && request.longitude() != null;
+        double effectiveRadius = request.radiusMeters() != null ? request.radiusMeters() : DEFAULT_NEARBY_RADIUS_METERS;
+        if (hasCoordinates) {
             pageResults = placeService.getNearbyPlaces(
                     request.latitude(),
                     request.longitude(),
-                    request.radiusMeters(),
+                    effectiveRadius,
+                    filters.category(),
                     PageRequest.of(0, 15)
             );
         } else {
@@ -133,6 +146,9 @@ public class AiAssistantService {
                     request.query(),
                     filters.city(),
                     filters.category(),
+                    request.latitude(),
+                    request.longitude(),
+                    hasCoordinates ? effectiveRadius : null,
                     false,
                     15
             );
@@ -1004,19 +1020,21 @@ public class AiAssistantService {
         List<String> requiredFeatures = new ArrayList<>();
         String extractedKeyword = null;
 
+        Set<String> knownCategories = getKnownCategoryCodes();
+
         // Try LLM parsing if external provider is available
         AiClient client = selectClient();
         if (client.isAvailable() && client != fallbackClient) {
             try {
                 String prompt = String.format(
                         "Extract search filters as JSON with keys: category (one of %s), city (string or null), state (string or null), requiredFeatures (array of FeatureType codes or empty), keyword (string or null). Query: \"%s\". Return JSON only.",
-                        KNOWN_CATEGORIES, query
+                        knownCategories, query
                 );
                 String json = client.completeChat(prompt, List.of(AiChatMessage.user(query)), 200, 0.0);
                 if (json != null && json.contains("{")) {
                     JsonNode node = objectMapper.readTree(json.substring(json.indexOf("{"), json.lastIndexOf("}") + 1));
                     String catNode = node.path("category").asText(null);
-                    if (catNode != null && KNOWN_CATEGORIES.contains(catNode.toUpperCase())) {
+                    if (catNode != null && knownCategories.contains(catNode.toUpperCase())) {
                         category = catNode.toUpperCase();
                     }
                     String cityNode = node.path("city").asText(null);
@@ -1068,7 +1086,7 @@ public class AiAssistantService {
         // 2. Resolve Category & Category Synonyms
         if (category == null) {
             // Check exact known categories first
-            for (String cat : KNOWN_CATEGORIES) {
+            for (String cat : knownCategories) {
                 String catLower = cat.toLowerCase();
                 if (lower.contains(catLower) || lower.contains(catLower + "s")) {
                     category = cat;
