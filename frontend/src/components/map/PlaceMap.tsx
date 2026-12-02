@@ -1,5 +1,11 @@
 import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
-import maplibregl, { Map as MapLibreMap, Marker, NavigationControl, Popup } from 'maplibre-gl';
+import maplibregl, {
+  AttributionControl,
+  Map as MapLibreMap,
+  Marker,
+  NavigationControl,
+  Popup,
+} from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import { Place } from '../../types/place';
 import {
@@ -12,8 +18,15 @@ import {
   Layers,
   Info,
   Loader2,
+  RefreshCw,
 } from 'lucide-react';
 import { formatCoordinates } from '../../services/placesNormalization';
+import {
+  DEFAULT_MAP_STYLE_URL,
+  FALLBACK_MAP_STYLE_URL,
+  buildPlacePopupHtml,
+  clusterPlacesForZoom,
+} from './mapUtils';
 
 export interface SelectedLocationInfo {
   city?: string | null;
@@ -100,14 +113,18 @@ export const PlaceMap: React.FC<PlaceMapProps> = ({
   onMapClickRef.current = onMapClick;
 
   const [mapError, setMapError] = useState<string | null>(null);
+  const [tileWarning, setTileWarning] = useState<string | null>(null);
   const [isMapReady, setIsMapReady] = useState<boolean>(false);
   const [showSearchAreaButton, setShowSearchAreaButton] = useState<boolean>(false);
   const [currentZoom, setCurrentZoom] = useState<number>(11);
   const [showSatelliteNotice, setShowSatelliteNotice] = useState<boolean>(false);
+  const [mapRetryNonce, setMapRetryNonce] = useState<number>(0);
+  const fallbackAppliedRef = useRef<boolean>(false);
+  const lastFitSignatureRef = useRef<string>('');
 
-  // Map style URL: from .env, or non-token open vector tile style
-  const styleUrl =
-    import.meta.env.VITE_MAP_STYLE_URL || 'https://demotiles.maplibre.org/style.json';
+  // Map style URL: configurable via VITE_MAP_STYLE_URL, defaults to OpenFreeMap street-level style
+  const primaryStyleUrl = import.meta.env.VITE_MAP_STYLE_URL || DEFAULT_MAP_STYLE_URL;
+  const fallbackStyleUrl = import.meta.env.VITE_MAP_FALLBACK_STYLE_URL || FALLBACK_MAP_STYLE_URL;
 
   // Fly to user location helper
   const handleRecenterOnUser = useCallback(() => {
@@ -135,23 +152,34 @@ export const PlaceMap: React.FC<PlaceMapProps> = ({
   // 1. Initialize MapLibre GL
   useEffect(() => {
     if (!mapContainerRef.current) return;
+    setMapError(null);
+    setTileWarning(null);
+    fallbackAppliedRef.current = false;
 
     try {
       const map = new MapLibreMap({
         container: mapContainerRef.current,
-        style: styleUrl,
+        style: primaryStyleUrl,
         center: [72.8777, 19.0760], // Default center: Metro City (Mumbai)
         zoom: 11,
         attributionControl: false,
       });
 
-      // Add navigation controls (zoom + compass)
+      // Add navigation controls (zoom + compass) and compact OSM attribution
       map.addControl(new NavigationControl({ showCompass: true }), 'top-right');
+      map.addControl(
+        new AttributionControl({
+          compact: true,
+          customAttribution: '© OpenStreetMap contributors',
+        }),
+        'bottom-right'
+      );
 
       map.on('load', () => {
         mapInstanceRef.current = map;
         setIsMapReady(true);
         setCurrentZoom(map.getZoom());
+        setTileWarning(null);
       });
 
       map.on('zoom', () => {
@@ -176,6 +204,17 @@ export const PlaceMap: React.FC<PlaceMapProps> = ({
 
       map.on('error', (e) => {
         console.warn('MapLibre GL encountered a rendering or resource event:', e);
+        if (!fallbackAppliedRef.current && fallbackStyleUrl && fallbackStyleUrl !== primaryStyleUrl) {
+          fallbackAppliedRef.current = true;
+          try {
+            map.setStyle(fallbackStyleUrl);
+            setTileWarning('Primary map tiles experienced an error; switched to fallback street style.');
+            return;
+          } catch {
+            // Fall through to user-facing warning
+          }
+        }
+        setTileWarning('Map tiles are temporarily unavailable. Venue list and search remain active.');
       });
 
       return () => {
@@ -188,7 +227,7 @@ export const PlaceMap: React.FC<PlaceMapProps> = ({
       const msg = err instanceof Error ? err.message : 'WebGL or canvas rendering is not supported.';
       setMapError(`Map preview unavailable: ${msg}`);
     }
-  }, [styleUrl]);
+  }, [primaryStyleUrl, fallbackStyleUrl, mapRetryNonce]);
 
   // 2. Fly to Selected Location (e.g. City/District/State chosen in search)
   useEffect(() => {
@@ -210,12 +249,14 @@ export const PlaceMap: React.FC<PlaceMapProps> = ({
     }
   }, [selectedLocation, isMapReady]);
 
-  // 3. Synchronize Place Markers (with distinctive AI Recommendation styling & deduplication)
+  // 3. Synchronize Place Markers (with zoom-aware clustering, AI styling & XSS-safe popups)
+  const zoomBucket = Math.floor(currentZoom);
+
   useEffect(() => {
     const map = mapInstanceRef.current;
     if (!map || !isMapReady) return;
 
-    // Remove old place markers
+    // Remove old place & cluster markers
     Object.values(markersRef.current).forEach((m) => m.remove());
     markersRef.current = {};
 
@@ -234,125 +275,159 @@ export const PlaceMap: React.FC<PlaceMapProps> = ({
       hasValidCoord = true;
     }
 
-    if (places.length > 0) {
-      places.forEach((place) => {
-        if (typeof place.longitude !== 'number' || typeof place.latitude !== 'number') return;
-        if (isNaN(place.longitude) || isNaN(place.latitude)) return;
+    const aiIdSet = new Set(aiRecMap.keys());
+    const { clusters, singles } = clusterPlacesForZoom(places, zoomBucket, selectedPlaceId, aiIdSet);
 
-        const isSelected = place.id === selectedPlaceId;
-        const aiRec = aiRecMap.get(place.id);
-        const isAiRecommended = Boolean(aiRec);
+    places.forEach((p) => {
+      if (typeof p.longitude === 'number' && typeof p.latitude === 'number' && !isNaN(p.longitude) && !isNaN(p.latitude)) {
+        bounds.extend([p.longitude, p.latitude]);
+        hasValidCoord = true;
+      }
+    });
 
-        // Custom marker DOM element
-        const el = document.createElement('button');
-        el.type = 'button';
-        el.className = `place-map-marker group transition-all duration-200 cursor-pointer ${
-          isSelected
-            ? 'z-30 scale-125'
-            : isAiRecommended
-            ? 'z-20 hover:scale-110'
-            : 'z-10 hover:scale-110'
-        }`;
-        el.setAttribute(
-          'aria-label',
-          isAiRecommended ? `AI Recommendation: ${place.name}` : `Select ${place.name}`
-        );
+    // Render cluster markers
+    clusters.forEach((cluster) => {
+      const clusterEl = document.createElement('button');
+      clusterEl.type = 'button';
+      clusterEl.className = 'place-cluster-marker z-10 hover:scale-110 transition-transform cursor-pointer';
+      clusterEl.setAttribute(
+        'aria-label',
+        `Cluster of ${cluster.places.length} places. Click to zoom in.`
+      );
+      clusterEl.innerHTML = `
+        <div style="
+          width: 36px;
+          height: 36px;
+          background-color: #0F766E;
+          border: 2.5px solid #ffffff;
+          border-radius: 9999px;
+          color: #ffffff;
+          font-size: 12px;
+          font-weight: 800;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          box-shadow: 0 4px 10px rgba(15, 118, 110, 0.35);
+        ">
+          ${cluster.places.length}
+        </div>
+      `;
+      clusterEl.addEventListener('click', (e) => {
+        e.stopPropagation();
+        map.flyTo({
+          center: [cluster.lng, cluster.lat],
+          zoom: Math.min(Math.max(map.getZoom() + 2, 14), 16),
+          speed: 1.3,
+          essential: true,
+        });
+      });
 
-        // Marker appearance based on state
-        let bgColor = '#0d9488'; // Teal default
-        let strokeColor = '#ffffff';
-        let iconSvg = `
-          <svg style="width: 14px; height: 14px; color: #ffffff;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+      const clusterMarker = new Marker({ element: clusterEl })
+        .setLngLat([cluster.lng, cluster.lat])
+        .addTo(map);
+      markersRef.current[cluster.id] = clusterMarker;
+    });
+
+    // Render individual markers
+    singles.forEach((place) => {
+      const isSelected = place.id === selectedPlaceId;
+      const aiRec = aiRecMap.get(place.id);
+      const isAiRecommended = Boolean(aiRec);
+
+      const el = document.createElement('button');
+      el.type = 'button';
+      el.className = `place-map-marker group transition-all duration-200 cursor-pointer ${
+        isSelected
+          ? 'z-30 scale-125'
+          : isAiRecommended
+          ? 'z-20 hover:scale-110'
+          : 'z-10 hover:scale-110'
+      }`;
+      el.setAttribute(
+        'aria-label',
+        isAiRecommended ? `AI Recommendation: ${place.name}` : `Select ${place.name}`
+      );
+
+      let bgColor = '#0d9488'; // Teal default
+      let strokeColor = '#ffffff';
+      let iconSvg = `
+        <svg style="width: 14px; height: 14px; color: #ffffff;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"></path>
+          <circle cx="12" cy="10" r="3"></circle>
+        </svg>
+      `;
+
+      if (isSelected) {
+        bgColor = '#f59e0b'; // Amber
+        iconSvg = `
+          <svg style="width: 16px; height: 16px; color: #0f172a;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
             <path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"></path>
             <circle cx="12" cy="10" r="3"></circle>
           </svg>
         `;
-
-        if (isSelected) {
-          bgColor = '#f59e0b'; // Amber
-          iconSvg = `
-            <svg style="width: 16px; height: 16px; color: #0f172a;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"></path>
-              <circle cx="12" cy="10" r="3"></circle>
-            </svg>
-          `;
-        } else if (isAiRecommended) {
-          bgColor = '#7c3aed'; // Violet/Indigo
-          strokeColor = '#e9d5ff';
-          iconSvg = `
-            <svg style="width: 14px; height: 14px; color: #ffffff;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/>
-            </svg>
-          `;
-        }
-
-        const size = isSelected ? '36px' : isAiRecommended ? '32px' : '28px';
-        const boxShadow = isAiRecommended
-          ? '0 0 12px rgba(124, 58, 237, 0.65), 0 4px 6px -1px rgba(0, 0, 0, 0.25)'
-          : '0 4px 6px -1px rgba(0, 0, 0, 0.2)';
-
-        el.innerHTML = `
-          <div style="
-            width: ${size};
-            height: ${size};
-            background-color: ${bgColor};
-            border: 2px solid ${strokeColor};
-            border-radius: 9999px;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            box-shadow: ${boxShadow};
-            transition: transform 0.2s;
-          ">
-            ${iconSvg}
-          </div>
+      } else if (isAiRecommended) {
+        bgColor = '#7c3aed'; // Violet/Indigo
+        strokeColor = '#e9d5ff';
+        iconSvg = `
+          <svg style="width: 14px; height: 14px; color: #ffffff;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/>
+          </svg>
         `;
+      }
 
-        el.addEventListener('click', (e) => {
-          e.stopPropagation();
-          onSelectPlace(place.id);
+      const size = isSelected ? '36px' : isAiRecommended ? '32px' : '28px';
+      const boxShadow = isAiRecommended
+        ? '0 0 12px rgba(124, 58, 237, 0.65), 0 4px 6px -1px rgba(0, 0, 0, 0.25)'
+        : '0 4px 6px -1px rgba(0, 0, 0, 0.2)';
+
+      el.innerHTML = `
+        <div style="
+          width: ${size};
+          height: ${size};
+          background-color: ${bgColor};
+          border: 2px solid ${strokeColor};
+          border-radius: 9999px;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          box-shadow: ${boxShadow};
+          transition: transform 0.2s;
+        ">
+          ${iconSvg}
+        </div>
+      `;
+
+      el.addEventListener('click', (e) => {
+        e.stopPropagation();
+        onSelectPlace(place.id);
+      });
+
+      const popup = new Popup({ offset: 16, closeButton: false })
+        .setHTML(buildPlacePopupHtml(place, aiRec));
+
+      const marker = new Marker({ element: el })
+        .setLngLat([place.longitude, place.latitude])
+        .setPopup(popup)
+        .addTo(map);
+
+      markersRef.current[place.id] = marker;
+    });
+
+    // Auto-fit bounds only when the place/location set changes (not on manual cluster zoom)
+    const fitSignature = `${places.map((p) => p.id).join(',')}|${userLocation?.lat ?? ''},${userLocation?.lng ?? ''}`;
+    if (fitSignature !== lastFitSignatureRef.current) {
+      lastFitSignatureRef.current = fitSignature;
+      if (hasValidCoord && !selectedPlaceId && (places.length > 1 || (places.length === 1 && userLocation))) {
+        map.fitBounds(bounds, { padding: 60, maxZoom: 15, duration: 800 });
+      } else if (userLocation && places.length === 0 && !selectedPlaceId) {
+        map.flyTo({
+          center: [userLocation.lng, userLocation.lat],
+          zoom: 14,
+          speed: 1.2,
         });
-
-        // Popup with details and optional AI recommendation reasoning
-        let popupHtml = `
-          <div style="font-family: inherit; font-size: 12px; padding: 4px; max-width: 240px;">
-            <div style="font-weight: 700; color: #0f172a; margin-bottom: 2px;">${place.name}</div>
-            <div style="font-size: 11px; color: #64748b; margin-bottom: 4px;">${place.address || ''}${place.city ? `, ${place.city}` : ''}</div>
-            <span style="font-size: 9px; font-weight: 600; padding: 2px 6px; background-color: #f1f5f9; color: #475569; border-radius: 4px; border: 1px solid #e2e8f0;">${place.category?.replace(/_/g, ' ')}</span>
-        `;
-        if (isAiRecommended && aiRec?.matchReason) {
-          popupHtml += `
-            <div style="margin-top: 6px; padding: 5px 7px; background-color: #f5f3ff; border: 1px solid #ddd6fe; border-radius: 6px; font-size: 10px; color: #5b21b6; line-height: 1.35;">
-              <span style="font-weight: 700;">✨ AI Recommendation:</span> ${aiRec.matchReason}
-            </div>
-          `;
-        }
-        popupHtml += `</div>`;
-
-        const popup = new Popup({ offset: 16, closeButton: false }).setHTML(popupHtml);
-
-        const marker = new Marker({ element: el })
-          .setLngLat([place.longitude, place.latitude])
-          .setPopup(popup)
-          .addTo(map);
-
-        markersRef.current[place.id] = marker;
-        bounds.extend([place.longitude, place.latitude]);
-        hasValidCoord = true;
-      });
+      }
     }
-
-    // Auto-fit bounds if multiple points exist and user hasn't explicitly selected one
-    if (hasValidCoord && !selectedPlaceId && (places.length > 1 || (places.length === 1 && userLocation))) {
-      map.fitBounds(bounds, { padding: 60, maxZoom: 15, duration: 800 });
-    } else if (userLocation && places.length === 0 && !selectedPlaceId) {
-      map.flyTo({
-        center: [userLocation.lng, userLocation.lat],
-        zoom: 14,
-        speed: 1.2,
-      });
-    }
-  }, [places, selectedPlaceId, isMapReady, onSelectPlace, userLocation, aiRecommendations]);
+  }, [places, selectedPlaceId, isMapReady, onSelectPlace, userLocation, aiRecommendations, zoomBucket]);
 
   // 4. User Current Location Pin with Real-time Radar Pulse and Accuracy Popup
   useEffect(() => {
@@ -528,6 +603,27 @@ export const PlaceMap: React.FC<PlaceMapProps> = ({
     >
       {/* Map Canvas Container */}
       <div ref={mapContainerRef} className="w-full h-full" />
+
+      {/* Tile / Style Recovery Banner */}
+      {tileWarning && (
+        <div
+          role="status"
+          className="absolute bottom-16 left-3 right-3 z-30 flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-amber-50/95 border border-amber-300 text-amber-900 text-xs shadow-md"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+            <span className="truncate">{tileWarning}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setMapRetryNonce((n) => n + 1)}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-[11px] shrink-0 cursor-pointer"
+          >
+            <RefreshCw className="w-3 h-3" />
+            <span>Retry Map</span>
+          </button>
+        </div>
+      )}
 
       {/* Selected Location Overlay with Zoom-Adaptive Badge */}
       {selectedLocation && (selectedLocation.city || selectedLocation.state || selectedLocation.district) && (
@@ -790,7 +886,16 @@ export const PlaceMap: React.FC<PlaceMapProps> = ({
           )}
         </div>
 
-        <div className="flex items-center gap-2 text-[11px] text-slate-300 font-mono">
+        <div className="flex items-center gap-2 text-[11px] text-slate-300 font-mono pointer-events-auto">
+          <a
+            href="https://www.openstreetmap.org/copyright"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-slate-300 hover:text-white underline decoration-slate-500"
+          >
+            © OpenStreetMap contributors
+          </a>
+          <span className="text-slate-500 hidden sm:inline">•</span>
           <span className="text-slate-400 hidden sm:inline">MapLibre GL</span>
           <Compass className="w-3.5 h-3.5 text-teal-400" />
           <span>PostGIS SRID 4326</span>

@@ -10,6 +10,7 @@ import com.accessmap.dto.FeatureStatusDto;
 import com.accessmap.dto.PlaceDto;
 import com.accessmap.dto.ai.*;
 import com.accessmap.entity.*;
+import com.accessmap.exception.AiServiceUnavailableException;
 import com.accessmap.exception.BadRequestException;
 import com.accessmap.exception.ResourceNotFoundException;
 import com.accessmap.repository.AccessibilityReportRepository;
@@ -61,6 +62,21 @@ public class AiAssistantService {
     // Task 5: Dynamic Place Discovery Engine
     private final PlaceDiscoveryService placeDiscoveryService;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private org.springframework.core.env.Environment environment;
+
+    private void ensureAiAvailable() {
+        if (!properties.isEnabled()) {
+            throw new AiServiceUnavailableException(
+                    "AI Assistant is currently disabled until a live AI provider is configured.");
+        }
+        if (environment != null && environment.matchesProfiles("prod")
+                && (openAiClient == null || !openAiClient.isAvailable())) {
+            throw new AiServiceUnavailableException(
+                    "AI Assistant is unavailable in production without a configured live AI provider and API key.");
+        }
+    }
+
     private static final double DEFAULT_NEARBY_RADIUS_METERS = 5000.0;
 
     private Set<String> getKnownCategoryCodes() {
@@ -89,6 +105,7 @@ public class AiAssistantService {
      */
     @Transactional
     public AiSearchResponse naturalLanguageSearch(AiSearchRequest request, String rateLimitKey) {
+        ensureAiAvailable();
         validateInput(request.query(), "Search query");
         rateLimiterService.checkRateLimit(rateLimitKey);
 
@@ -189,6 +206,7 @@ public class AiAssistantService {
      */
     @Transactional(readOnly = true)
     public AiProfileExplanationResponse explainPlaceProfile(UUID placeId, String rateLimitKey) {
+        ensureAiAvailable();
         rateLimiterService.checkRateLimit(rateLimitKey);
 
         Place place = placeRepository.findById(placeId)
@@ -261,6 +279,7 @@ public class AiAssistantService {
      * Assists users in drafting high-quality, actionable community accessibility reports.
      */
     public AiReportAssistanceResponse improveReport(AiReportAssistanceRequest request, String rateLimitKey) {
+        ensureAiAvailable();
         validateInput(request.draftDescription(), "Draft description");
         rateLimiterService.checkRateLimit(rateLimitKey);
 
@@ -324,6 +343,7 @@ public class AiAssistantService {
      */
     @Transactional(readOnly = true)
     public AiChatResponse chat(AiChatRequest request, String rateLimitKey) {
+        ensureAiAvailable();
         String query = request.message() != null ? request.message().trim() : "";
         validateInput(query, "Message");
         rateLimiterService.checkRateLimit(rateLimitKey);

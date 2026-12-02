@@ -50,11 +50,14 @@ public class SecurityConfig {
     private final UserRepository userRepository;
     // @Lazy breaks the circular dependency: SecurityConfig → JwtAuthenticationFilter → SecurityConfig
     private final JwtAuthenticationFilter jwtAuthFilter;
+    private final OriginVerifyAndRateLimitFilter originVerifyAndRateLimitFilter;
 
     public SecurityConfig(UserRepository userRepository,
-                          @Lazy JwtAuthenticationFilter jwtAuthFilter) {
+                          @Lazy JwtAuthenticationFilter jwtAuthFilter,
+                          OriginVerifyAndRateLimitFilter originVerifyAndRateLimitFilter) {
         this.userRepository = userRepository;
         this.jwtAuthFilter = jwtAuthFilter;
+        this.originVerifyAndRateLimitFilter = originVerifyAndRateLimitFilter;
     }
 
     @Value("${accessmap.cors.allowed-origins:http://localhost:5173,http://localhost:5174,http://localhost:3000}")
@@ -126,9 +129,10 @@ public class SecurityConfig {
                 // Public media delivery (avatars, evidence images)
                 .requestMatchers(HttpMethod.GET, "/api/v1/media/**").permitAll()
                 .requestMatchers(HttpMethod.HEAD, "/api/v1/media/**").permitAll()
-                // Health and monitoring endpoints (custom + Spring Actuator)
+                // Health and monitoring endpoints (custom + Spring Actuator health/info only)
                 .requestMatchers("/api/v1/health").permitAll()
-                .requestMatchers("/actuator/**").permitAll()
+                .requestMatchers("/actuator/health", "/actuator/health/**", "/actuator/info").permitAll()
+                .requestMatchers("/actuator/**").hasRole("ADMIN")
                 // AI Assistant endpoints (publicly accessible with IP/user rate limiting)
                 .requestMatchers("/api/v1/ai/assistant/**").permitAll()
                 // Community review submissions (any authenticated user)
@@ -158,6 +162,7 @@ public class SecurityConfig {
             )
             .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
             .authenticationProvider(authenticationProvider())
+            .addFilterBefore(originVerifyAndRateLimitFilter, UsernamePasswordAuthenticationFilter.class)
             .addFilterBefore(jwtAuthFilter, UsernamePasswordAuthenticationFilter.class);
 
         return http.build();

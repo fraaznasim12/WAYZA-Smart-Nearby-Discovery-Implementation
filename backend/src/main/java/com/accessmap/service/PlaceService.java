@@ -226,7 +226,7 @@ public class PlaceService {
 
         String cat = (category != null && !category.isBlank() && !category.equalsIgnoreCase("ALL"))
                 ? category.trim().toUpperCase() : null;
-        return placeRepository.findInViewport(west, south, east, north, cat, pageable)
+        return placeRepository.findInViewport(west, south, east, north, cat, isDemoEnabled(), pageable)
                 .map(p -> toDto(p, null));
     }
 
@@ -298,10 +298,11 @@ public class PlaceService {
         if (dbType == DatabaseType.H2) {
             places = findNearbyInMemoryFallback(latitude, longitude, radiusMeters, category, pageable);
         } else {
+            boolean includeDemo = isDemoEnabled();
             if (category != null && !category.isBlank() && !category.equalsIgnoreCase("ALL")) {
-                places = placeRepository.findNearbyWithCategory(longitude, latitude, radiusMeters, category.trim().toUpperCase(), pageable);
+                places = placeRepository.findNearbyWithCategory(longitude, latitude, radiusMeters, category.trim().toUpperCase(), includeDemo, pageable);
             } else {
-                places = placeRepository.findNearby(longitude, latitude, radiusMeters, pageable);
+                places = placeRepository.findNearby(longitude, latitude, radiusMeters, includeDemo, pageable);
             }
         }
 

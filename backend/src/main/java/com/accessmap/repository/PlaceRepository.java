@@ -23,6 +23,7 @@ public interface PlaceRepository extends JpaRepository<Place, UUID>, JpaSpecific
         SELECT p.*
         FROM places p
         WHERE p.is_active = true
+          AND (:includeDemo = true OR NOT (LOWER(COALESCE(p.source_name, '')) = 'platform_seed' AND LOWER(COALESCE(p.city, '')) = 'metro city'))
           AND ST_DWithin(
                 p.geom::geography,
                 ST_SetSRID(ST_MakePoint(:lng, :lat), 4326)::geography,
@@ -36,6 +37,7 @@ public interface PlaceRepository extends JpaRepository<Place, UUID>, JpaSpecific
         countQuery = """
         SELECT COUNT(*) FROM places p
         WHERE p.is_active = true
+          AND (:includeDemo = true OR NOT (LOWER(COALESCE(p.source_name, '')) = 'platform_seed' AND LOWER(COALESCE(p.city, '')) = 'metro city'))
           AND ST_DWithin(
                 p.geom::geography,
                 ST_SetSRID(ST_MakePoint(:lng, :lat), 4326)::geography,
@@ -47,6 +49,7 @@ public interface PlaceRepository extends JpaRepository<Place, UUID>, JpaSpecific
         @Param("lng") double longitude,
         @Param("lat") double latitude,
         @Param("radiusMeters") double radiusMeters,
+        @Param("includeDemo") boolean includeDemo,
         Pageable pageable
     );
 
@@ -54,6 +57,7 @@ public interface PlaceRepository extends JpaRepository<Place, UUID>, JpaSpecific
         SELECT p.*
         FROM places p
         WHERE p.is_active = true
+          AND (:includeDemo = true OR NOT (LOWER(COALESCE(p.source_name, '')) = 'platform_seed' AND LOWER(COALESCE(p.city, '')) = 'metro city'))
           AND ST_DWithin(
                 p.geom::geography,
                 ST_SetSRID(ST_MakePoint(:lng, :lat), 4326)::geography,
@@ -68,6 +72,7 @@ public interface PlaceRepository extends JpaRepository<Place, UUID>, JpaSpecific
         countQuery = """
         SELECT COUNT(*) FROM places p
         WHERE p.is_active = true
+          AND (:includeDemo = true OR NOT (LOWER(COALESCE(p.source_name, '')) = 'platform_seed' AND LOWER(COALESCE(p.city, '')) = 'metro city'))
           AND ST_DWithin(
                 p.geom::geography,
                 ST_SetSRID(ST_MakePoint(:lng, :lat), 4326)::geography,
@@ -81,6 +86,7 @@ public interface PlaceRepository extends JpaRepository<Place, UUID>, JpaSpecific
         @Param("lat") double latitude,
         @Param("radiusMeters") double radiusMeters,
         @Param("category") String category,
+        @Param("includeDemo") boolean includeDemo,
         Pageable pageable
     );
 
@@ -88,6 +94,7 @@ public interface PlaceRepository extends JpaRepository<Place, UUID>, JpaSpecific
         SELECT p.*
         FROM places p
         WHERE p.is_active = true
+          AND (:includeDemo = true OR NOT (LOWER(COALESCE(p.source_name, '')) = 'platform_seed' AND LOWER(COALESCE(p.city, '')) = 'metro city'))
           AND p.geom && ST_MakeEnvelope(:west, :south, :east, :north, 4326)
           AND (:category IS NULL OR UPPER(p.category) = UPPER(:category))
         ORDER BY p.name ASC
@@ -95,6 +102,7 @@ public interface PlaceRepository extends JpaRepository<Place, UUID>, JpaSpecific
         countQuery = """
         SELECT COUNT(*) FROM places p
         WHERE p.is_active = true
+          AND (:includeDemo = true OR NOT (LOWER(COALESCE(p.source_name, '')) = 'platform_seed' AND LOWER(COALESCE(p.city, '')) = 'metro city'))
           AND p.geom && ST_MakeEnvelope(:west, :south, :east, :north, 4326)
           AND (:category IS NULL OR UPPER(p.category) = UPPER(:category))
         """,
@@ -105,6 +113,7 @@ public interface PlaceRepository extends JpaRepository<Place, UUID>, JpaSpecific
         @Param("east") double east,
         @Param("north") double north,
         @Param("category") String category,
+        @Param("includeDemo") boolean includeDemo,
         Pageable pageable
     );
 

@@ -326,15 +326,28 @@ export const AiAssistantPage: React.FC = () => {
 
       setMessages((prev) => [...prev, assistantMsg]);
     } catch (err: unknown) {
-      const errText = err instanceof Error ? err.message : 'Unable to complete AI request.';
-      setErrorMessage(errText);
+      const axiosErr = err as {
+        response?: { status?: number; data?: { error?: { code?: string; message?: string } } };
+      };
+      const apiErrCode = axiosErr?.response?.data?.error?.code;
+      const apiErrMsg = axiosErr?.response?.data?.error?.message;
+      const isAiUnavailable =
+        axiosErr?.response?.status === 503 || apiErrCode === 'AI_UNAVAILABLE';
+
+      const friendlyMessage = isAiUnavailable
+        ? apiErrMsg ||
+          'The AI Assistant is currently offline until a live AI provider is configured. You can still search and filter verified venues on the Explore page.'
+        : apiErrMsg || (err instanceof Error ? err.message : 'Unable to complete AI request.');
+
+      setErrorMessage(friendlyMessage);
       setMessages((prev) => [
         ...prev,
         {
           id: 'err_' + Date.now(),
           role: 'assistant',
-          content:
-            "I encountered a problem processing your request. If this is a natural language search, you can also explore places directly on the Explore page.",
+          content: isAiUnavailable
+            ? friendlyMessage
+            : "I encountered a problem processing your request. If this is a natural language search, you can also explore places directly on the Explore page.",
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         },
       ]);

@@ -2,6 +2,7 @@ package com.accessmap.service;
 
 import io.minio.*;
 import io.minio.http.Method;
+import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
 import net.coobird.thumbnailator.Thumbnails;
 import org.apache.tika.Tika;
@@ -80,6 +81,55 @@ public class MediaStorageService {
 
     @Value("${accessmap.storage.presigned-url-expiry-minutes:60}")
     private int presignedUrlExpiryMinutes;
+
+    @Value("${accessmap.storage.require-remote:false}")
+    private boolean requireRemoteStorage;
+
+    @PostConstruct
+    public void validateStorageConfiguration() {
+        if (!requireRemoteStorage) {
+            return;
+        }
+        validateRemoteStorageSettings(storageProvider, storageEndpoint, accessKey, secretKey, bucket);
+    }
+
+    /**
+     * Validates that production media storage is configured for remote S3-compatible
+     * object storage (e.g. Cloudflare R2) and never falls back to ephemeral container disk.
+     */
+    public static void validateRemoteStorageSettings(
+            String provider, String endpoint, String accessKey, String secretKey, String bucket) {
+        String normalizedProvider = provider != null ? provider.trim().toLowerCase() : "";
+        if (!"s3".equals(normalizedProvider) && !"minio".equals(normalizedProvider)) {
+            throw new IllegalStateException(
+                    "STORAGE CONFIGURATION ERROR: Production requires STORAGE_PROVIDER=s3 (Cloudflare R2). " +
+                    "Local/auto ephemeral container storage is forbidden in production (found: '" + provider + "').");
+        }
+        if (isMissingOrPlaceholder(endpoint) || endpoint.contains("localhost") || endpoint.contains("127.0.0.1")) {
+            throw new IllegalStateException(
+                    "STORAGE CONFIGURATION ERROR: STORAGE_ENDPOINT must point to a valid remote S3/R2 endpoint in production.");
+        }
+        if (isMissingOrPlaceholder(accessKey) || "accessmap_minio".equals(accessKey.trim())) {
+            throw new IllegalStateException(
+                    "STORAGE CONFIGURATION ERROR: STORAGE_ACCESS_KEY must be set to a valid remote credential in production.");
+        }
+        if (isMissingOrPlaceholder(secretKey) || "accessmap_minio_secret".equals(secretKey.trim())) {
+            throw new IllegalStateException(
+                    "STORAGE CONFIGURATION ERROR: STORAGE_SECRET_KEY must be set to a valid remote credential in production.");
+        }
+        if (isMissingOrPlaceholder(bucket)) {
+            throw new IllegalStateException(
+                    "STORAGE CONFIGURATION ERROR: STORAGE_BUCKET must be configured in production.");
+        }
+    }
+
+    private static boolean isMissingOrPlaceholder(String value) {
+        if (value == null || value.isBlank()) {
+            return true;
+        }
+        String lower = value.trim().toLowerCase();
+        return lower.startsWith("replace_with_") || lower.contains("your_cloudflare_account_id");
+    }
 
     /** Supported MIME types after Tika content detection. */
     private static final Set<String> ALLOWED_MIME_TYPES = Set.of(
